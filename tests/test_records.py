@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -65,6 +66,46 @@ class ReplayTests(unittest.TestCase):
         notify.assert_called_once_with({"record_dir": fallback})
         self.assertEqual(embedded(rec.path)["result"], "手动停止")
 
+    def test_temporary_lock_retries_same_file(self):
+        notify = Mock()
+        fallback = self.root / "backup"
+        replace = os.replace
+        attempts = []
+
+        def held_once(src, dst):
+            attempts.append(dst)
+            if len(attempts) == 1:
+                raise PermissionError("busy")
+            replace(src, dst)
+
+        with patch("rescue_bogu.records.directories", return_value=(self.root, fallback)):
+            with Recorder(Mock(), notify) as rec:
+                rec.start(self.state, self.vision, self.frame, self.hint, {}, 1, 1, 1, False)
+                original = rec.path
+                with patch("rescue_bogu.records.os.replace", side_effect=held_once):
+                    rec.finish("胜利")
+        self.assertEqual(attempts, [original, original])
+        self.assertEqual(embedded(original)["result"], "胜利")
+        self.assertEqual(list(self.root.iterdir()), [original])
+        notify.assert_called_once_with({"record_dir": self.root})
+
+    def test_failed_update_does_not_move_or_duplicate_replay(self):
+        notify = Mock()
+        fallback = self.root / "backup"
+        with patch("rescue_bogu.records.directories", return_value=(self.root, fallback)):
+            with Recorder(Mock(), notify) as rec:
+                rec.start(self.state, self.vision, self.frame, self.hint, {}, 1, 1, 1, False)
+                original = rec.path
+                rec.event("pending")
+                with patch("rescue_bogu.records.os.replace", side_effect=OSError("unavailable")):
+                    rec.save()
+                self.assertEqual(embedded(original)["events"], [])
+                self.assertEqual(list(self.root.iterdir()), [original])
+                rec.finish("手动停止")
+        self.assertEqual(embedded(original)["events"][0][1], "pending")
+        self.assertEqual(list(self.root.iterdir()), [original])
+        notify.assert_called_once_with({"record_dir": self.root})
+
     def test_frozen_directory(self):
         with patch.object(sys, "frozen", True, create=True), patch.object(sys, "executable", str(self.root / "app.exe")):
             self.assertEqual(directories()[0], self.root / "records")
@@ -87,8 +128,8 @@ class ReplayTests(unittest.TestCase):
         desktop.find_game_window.return_value = info
         desktop.DesktopWindow.return_value = window
         args = Namespace(play=False, rounds=2, startup_timeout=4, poll_interval=.001, verify_timeout=1)
-        # One rabbit remains on row one. All input, captures and resets are simulated.
-        state = GameState(Board((self.hint.clue,) * 49), 63)
+        # Only the king at (1,7) remains frozen on row one.
+        state = GameState(self.board, 63)
         def read(window, vision, *args, **kwargs):
             vision.read_board(self.frame)
             return self.frame, state, self.hint

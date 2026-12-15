@@ -64,6 +64,31 @@ class LiveRoundTests(unittest.TestCase):
         self.assertEqual(self.window.capture.call_count, 4)
         self.window.click.assert_not_called()
 
+    def test_two_identical_obscured_frames_do_not_change_layout(self):
+        frame = self.vision._read_image(Path(__file__).parent / "fixtures" / "remaining_count_15.png")
+        original = self.vision.read_board(frame)
+        masked = frame.copy()
+        self.vision._cell_search_crop(masked, 2, 5, 1, 1)[:] = 45
+        self.window.capture.side_effect = [masked, masked, frame, frame]
+        _, state, _ = _read_live(self.window, self.vision, self.args, None)
+        self.assertEqual(self.window.capture.call_count, 4)
+        self.assertEqual(state.board, original.board)
+        self.assertEqual(state.rescued_mask, 0)
+
+    def test_frozen_layout_change_waits_for_original_then_unlocks_next_round(self):
+        frame = self.vision._read_image(Path(__file__).parent / "fixtures" / "remaining_count_15.png")
+        board = self.vision.read_board(frame).board
+        self.vision.round_board = board
+        different = frame.copy()
+        other = next(i for i, t in enumerate(board.cells) if t != board.cells[19])
+        self.vision._cell_search_crop(different, 2, 5, 1, 1)[:] = self.vision._cell_search_crop(
+            frame, *divmod(other, 7), 1, 1)
+        with self.assertRaisesRegex(VisionError, "布局不符"):
+            self.vision.read_board(different)
+        self.assertEqual(self.vision.read_board(frame).board, board)
+        self.vision.round_board = None
+        self.assertNotEqual(self.vision.read_board(different).board, board)
+
     def test_persistent_ice_stops_without_click(self):
         vision = Mock()
         vision.read_board.return_value = GameState(self.board)

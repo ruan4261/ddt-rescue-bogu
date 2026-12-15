@@ -263,12 +263,7 @@ class ControlPanel:
 
     def open_records(self, event):
         try:
-            try:
-                self.record_dir.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                backup = directories()[1]
-                backup.mkdir(parents=True, exist_ok=True)
-                self.set_records(backup)
+            self.record_dir.mkdir(parents=True, exist_ok=True)
             os.startfile(self.record_dir)
         except OSError as exc:
             self.log(f"无法打开复盘目录，{exc}", "提醒")

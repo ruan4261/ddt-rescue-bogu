@@ -13,6 +13,7 @@ from pathlib import Path
 import statistics
 import sys
 import tempfile
+import time
 
 from . import __version__
 from .line_planner import FAST_SEARCH_SECONDS
@@ -48,6 +49,17 @@ def reserve(folder, digest):
         except FileExistsError:
             continue
     raise OSError("无法分配复盘文件名")
+
+
+def _replace_record(tmp, destination):
+    # A browser or file indexer can briefly hold the destination open on Windows.
+    for delay in (0.04, 0.10, 0.20):
+        try:
+            os.replace(tmp, destination)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    os.replace(tmp, destination)
 
 
 def encode(content):
@@ -217,22 +229,18 @@ class Recorder:
         self.data["updated"] = now()
         raw = json.dumps(self.data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         html = template().replace("@@JSON@@", raw.replace("<", r"\u003c"))
-        primary, fallback = directories()
-        for folder in dict.fromkeys([self.path.parent if self.path else primary, fallback]):
-            new = self.path is None or self.path.parent != folder
+        # Select a directory only on the first successful write. All later
+        # snapshots must replace exactly that file, even after a sharing error.
+        new = self.path is None
+        folders = dict.fromkeys(directories()) if new else (self.path.parent,)
+        for folder in folders:
             tmp = destination = None
             try:
                 destination = reserve(folder, self.data["layout_hash"]) if new else self.path
                 with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=folder, delete=False) as out:
                     tmp = Path(out.name)
                     out.write(html)
-                os.replace(tmp, destination)
-                self.path = destination
-                if new:
-                    self.log(f"复盘文件已保存到 {destination}")
-                    if self.on_progress:
-                        self.on_progress({"record_dir": folder})
-                return
+                _replace_record(tmp, destination)
             except OSError as exc:
                 reason = str(exc)
                 for path in (tmp, destination if new else None):
@@ -241,4 +249,14 @@ class Recorder:
                             path.unlink(missing_ok=True)
                         except OSError:
                             pass
-        self.log(f"复盘保存失败，游戏将继续。{reason}")
+                continue
+            self.path = destination
+            if new:
+                self.log(f"复盘文件已保存到 {destination}")
+                if self.on_progress:
+                    self.on_progress({"record_dir": folder})
+            return
+        if self.path:
+            self.log(f"复盘更新失败，已保留上次记录，未切换目录。{self.path}（{reason}）")
+        else:
+            self.log(f"复盘保存失败，游戏将继续。{reason}")

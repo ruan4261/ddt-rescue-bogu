@@ -54,6 +54,7 @@ class VisionConfig:
     ice_min_top_center_edge_density: float = 0.145
     hint_min_score: float = 0.10
     hint_min_margin: float = 0.08
+    cell_min_score: float = 0.35
     reset_button_point: tuple[int, int] = (733, 301)
     reset_confirm_point: tuple[int, int] = (426, 372)
 
@@ -83,6 +84,7 @@ class GameVision:
         self._hint_templates = None
         self._focus_overlay_template = None
         self.last_board_read = None
+        self.round_board: Board | None = None
         self._load_dependencies_and_templates()
 
     @property
@@ -168,18 +170,25 @@ class GameVision:
             line: list[TargetType] = []
             for col in range(BOARD_SIZE):
                 search_crop = self._cell_search_crop(frame, row, col, sx, sy)
-                target, score, margin = self._classify_cell(search_crop, sx, sy)
+                target, score, _ = self._classify_cell(search_crop, sx, sy)
                 index = row * BOARD_SIZE + col
+                if score < self.config.cell_min_score:
+                    raise VisionError(
+                        f"格子 ({row+1},{col+1}) 可能被遮挡（匹配分 {score:.3f}），等待画面恢复。"
+                    )
                 confidences.append(score)
                 ice_density = self._ice_edge_density(self._cell_crop(frame, row, col, sx, sy))
                 ice_densities.append(ice_density)
+                frozen = self._is_frozen(search_crop, ice_density)
+                if self.round_board is not None and frozen and target != self.round_board.cells[index]:
+                    raise VisionError(f"待救格 ({row+1},{col+1}) 与本局布局不符，等待复核。")
                 line.append(target)
-                if not self._is_frozen(search_crop, ice_density):
+                if not frozen:
                     rescued_mask |= 1 << index
             rows.append(line)
-        if rescued_mask == (1 << BOARD_SIZE**2) - 1 and min(confidences) < 0.35:
-            raise VisionError("未能确认全部 49 个目标，等待通关画面稳定。")
-        self.last_board_read = BoardRead(Board.from_rows(rows), rescued_mask, tuple(confidences), tuple(ice_densities))
+        # Removal of ice changes the sprite, never its underlying type.
+        board = self.round_board or Board.from_rows(rows)
+        self.last_board_read = BoardRead(board, rescued_mask, tuple(confidences), tuple(ice_densities))
         return self.last_board_read
 
     def read_hint(self, frame) -> HintRead:
@@ -231,7 +240,8 @@ class GameVision:
             row, col = divmod(index, BOARD_SIZE)
             core_crop = self._cell_crop(after, row, col, sx, sy)
             search = self._cell_search_crop(after, row, col, sx, sy)
-            if not self._is_frozen(search, self._ice_edge_density(core_crop)):
+            if (not self._is_frozen(search, self._ice_edge_density(core_crop))
+                    and self._classify_cell(search, sx, sy)[1] >= self.config.cell_min_score):
                 changed.append(index)
         return tuple(changed)
 

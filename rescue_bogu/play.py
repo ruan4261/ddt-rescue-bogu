@@ -256,7 +256,7 @@ def _reset_and_load_round(window, vision, controls, args, log, stop_event):
             stable = 0
             time.sleep(args.poll_interval)
             continue
-        stable += 1
+        stable = stable + 1 if latest and latest[1].board == read.board else 1
         latest = (frame, GameState(read.board), hint)
         if stable >= 2:
             return latest
@@ -306,12 +306,14 @@ def _enable_ten(window, vision, controls, args, frame, log, stop_event):
 
 
 def _prepare_round(window, vision, controls, args, log, stop_event, update, number, ten, record=None):
+    vision.round_board = None
     frame, initial, initial_hint = _read_live(window, vision, args, stop_event)
     if initial.rescued_mask == FULL_MASK:
         update(status="重置区域")
         if number == 1:
             log("接手时已全部通关，旧局不计入目标，先重置区域。")
         frame, initial, initial_hint = _reset_and_load_round(window, vision, controls, args, log, stop_event)
+    vision.round_board = initial.board
     if record:
         record.start(initial, vision, frame, initial_hint, getattr(args, "target_labels", None),
                      number, args.rounds, controls.read_multiplier(frame), ten)
