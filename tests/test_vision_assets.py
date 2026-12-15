@@ -104,6 +104,48 @@ class VisionAssetTests(unittest.TestCase):
         self.assertTrue(hint.confident)
         self.assertGreater(hint.margin, 0.08)
 
+    def test_free_badge_does_not_affect_any_portrait(self):
+        vision = GameVision()
+        frame = np.zeros((628, 1000, 3), dtype=np.uint8)
+        badge = vision._read_image(ASSETS / "hints" / "shark_fin_gray_face_002.png")[88:, :48]
+        for target in TargetType:
+            samples = list((ASSETS / "hints").glob(f"{target.asset_key}_*.png"))
+            self.assertTrue(samples, target)
+            for path in samples:
+                with self.subTest(sample=path.name):
+                    portrait = cv2.resize(vision._read_image(path), (130, 122))
+                    frame[164:286, 665:795] = portrait
+                    frame[252:286, 665:713] = 0
+                    plain = vision.read_hint(frame)
+                    frame[252:286, 665:713] = badge
+                    free = vision.read_hint(frame)
+                    self.assertEqual(free.clue, target)
+                    self.assertTrue(free.confident)
+                    self.assertEqual(free.scores, plain.scores)
+
+    def test_compressed_skull_and_worker_with_free_badge(self):
+        vision = GameVision()
+        frame = np.zeros((628, 1000, 3), dtype=np.uint8)
+        skull = vision._read_image(ASSETS / "hints" / "shark_fin_gray_face_002.png")
+        worker = vision._read_image(ASSETS / "hints" / "orange_cap_blue_face_002.png")
+        worker[88:, :48] = skull[88:, :48]
+        for portrait, expected in [(skull, TargetType.SHARK_FIN_GRAY_FACE),
+                                   (worker, TargetType.ORANGE_CAP_BLUE_FACE)]:
+            shifted = cv2.warpAffine(portrait, np.float32([[1, 0, 2], [0, 1, -1]]), (130, 122))
+            encoded = cv2.imencode(".jpg", shifted, [cv2.IMWRITE_JPEG_QUALITY, 90])[1]
+            frame[164:286, 665:795] = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+            hint = vision.read_hint(frame)
+            self.assertEqual(hint.clue, expected)
+            self.assertTrue(hint.confident)
+            self.assertGreater(hint.margin, 0.20)
+
+    def test_badge_alone_cannot_trigger_a_move(self):
+        frame = np.zeros((628, 1000, 3), dtype=np.uint8)
+        vision = GameVision()
+        skull = vision._read_image(ASSETS / "hints" / "shark_fin_gray_face_002.png")
+        frame[252:286, 665:713] = skull[88:, :48]
+        self.assertFalse(vision.read_hint(frame).confident)
+
     def test_ui_guard_templates_exist(self):
         ui = ASSETS / "ui"
         for name in (

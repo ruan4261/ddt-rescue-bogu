@@ -52,7 +52,7 @@ class VisionConfig:
     cell_search_height: int = 65
     hint_box: tuple[int, int, int, int] = (665, 164, 795, 286)
     ice_min_top_center_edge_density: float = 0.145
-    hint_min_score: float = 0.10
+    hint_min_score: float = 0.45
     hint_min_margin: float = 0.08
     cell_min_score: float = 0.35
     reset_button_point: tuple[int, int] = (733, 301)
@@ -144,7 +144,7 @@ class GameVision:
                     if image is not None:
                         normalized = self._normalize_hint_crop(image)
                         self._hint_templates[target].append(normalized)
-                        self._hint_profiles[target].append(self._color_profile(normalized))
+                        self._hint_profiles[target].append(self._hint_profile(normalized))
 
     def _read_image(self, path: Path):
         """OpenCV imread can fail on non-ASCII Windows paths; decode bytes instead."""
@@ -206,16 +206,18 @@ class GameVision:
         if crop.size == 0 or crop.shape[0] < 40 or crop.shape[1] < 40:
             raise VisionError("hint portrait ROI falls outside the captured window")
         crop = self._normalize_hint_crop(crop)
-        profile = self._color_profile(crop)
+        profile = self._hint_profile(crop)
         scored = []
         for target, references in self._hint_profiles.items():
             histogram_score = max(self._profile_similarity(profile, reference) for reference in references)
-            direct_score = max((self._direct_hint_score(crop, sample) for sample in self._hint_templates[target]), default=-1.0)
-            # Labeled on-screen samples preserve distinctive shape details
-            # (for example, the flower/leaf on 粉珊瑚) that a color histogram
-            # can confuse with another pink target. Keep the histogram as a
-            # fallback for classes without a large-prompt sample.
-            score = max(histogram_score, 0.80 * max(0.0, direct_score) + 0.20 * histogram_score)
+            samples = self._hint_templates[target]
+            if samples:
+                # The two blue characters share a palette. A color match alone
+                # must never override their distinct hats and faces.
+                direct_score = max(self._direct_hint_score(crop, sample) for sample in samples)
+                score = 0.80 * max(0.0, direct_score) + 0.20 * histogram_score
+            else:
+                score = histogram_score
             scored.append((target, score))
         scored.sort(key=lambda pair: pair[1], reverse=True)
         best_target, best_score = scored[0]
@@ -403,14 +405,23 @@ class GameVision:
 
     def _normalize_hint_crop(self, image):
         cv2 = self._cv2
-        left, top, right, bottom = self.config.hint_box
-        return cv2.resize(image, (right - left, bottom - top), interpolation=cv2.INTER_AREA)
+        # Both the 115px panel and 122px full-window crops use one coordinate space.
+        return cv2.resize(image, (130, 122), interpolation=cv2.INTER_AREA)
+
+    def _hint_profile(self, image):
+        # Ignore the title, reset button and bottom-left 免费 badge, including
+        # its border, on both reference and live portraits. Preserve raw images.
+        portrait = image[10:113].copy()
+        portrait[78:, :48] = 0
+        return self._color_profile(portrait)
 
     def _direct_hint_score(self, image, template) -> float:
         cv2 = self._cv2
-        current_gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        template_gray = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
-        return float(cv2.matchTemplate(current_gray, template_gray, cv2.TM_CCOEFF_NORMED)[0, 0])
+        # Search the hat and upper face with ±4px tolerance. Even the outer
+        # search window ends above the badge, so it cannot affect correlation.
+        current_gray = cv2.cvtColor(image[10:88], cv2.COLOR_BGR2GRAY)
+        template_gray = cv2.cvtColor(template[14:84, 4:126], cv2.COLOR_BGR2GRAY)
+        return float(cv2.matchTemplate(current_gray, template_gray, cv2.TM_CCOEFF_NORMED).max())
 
     def save_hint_sample(self, frame, target: TargetType | int) -> Path:
         """Save a user-labeled clue crop for stronger future recognition."""
