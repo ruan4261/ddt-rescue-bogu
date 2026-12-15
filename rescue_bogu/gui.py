@@ -173,21 +173,24 @@ class ControlPanel:
         return panel
 
     def settings(self):
-        box = self.card(170)
+        box = self.card(137)
         box.columnconfigure(0, weight=1)
-        for i, title in ((0, "游戏窗口"), (2, "通关局数")):
-            tk.Label(box, text=title, font=font(12, True), fg=MUTED, bg=PAPER).grid(
-                row=0, column=i, sticky="w", padx=6)
+        tk.Label(box, text="游戏窗口", font=font(12, True), fg=MUTED, bg=PAPER).grid(
+            row=0, column=0, sticky="w", padx=6)
         self.combo = ttk.Combobox(box, state="readonly", font=font(), width=25)
         self.combo.grid(row=1, column=0, sticky="ew", padx=6, pady=4)
         self.combo.bind("<<ComboboxSelected>>", lambda e: self.reset_metrics())
         self.reload = Button(box, "刷新", self.refresh, 68)
         self.reload.grid(row=1, column=1, padx=(0, 16))
-        self.spin = ttk.Spinbox(box, from_=1, to=50, width=8, justify="center",
-                                textvariable=self.rounds, font=font(14, True))
-        self.spin.grid(row=1, column=2, padx=6)
+        self.ten_box = tk.Checkbutton(box, text="开启十倍解救", variable=self.tenfold,
+                                      bg=PAPER, activebackground=PAPER, fg=INK, font=font(13, True))
+        self.ten_box.grid(row=1, column=2, padx=4)
         row = tk.Frame(box, bg=PAPER)
-        row.grid(row=3, column=0, columnspan=3, sticky="ew", padx=4, pady=(5, 0))
+        row.grid(row=2, column=0, columnspan=3, sticky="ew", padx=4, pady=(7, 0))
+        tk.Label(row, text="目标通关局数", font=font(14, True), fg=INK, bg=PAPER).pack(side="left")
+        self.spin = ttk.Spinbox(row, from_=1, to=50, width=4, justify="center",
+                                textvariable=self.rounds, font=font(15, True))
+        self.spin.pack(side="left", padx=(8, 18))
         self.preview = Button(row, "预览下一步", lambda: self.launch(False), 124, 41)
         self.preview.pack(side="left")
         self.play = Button(row, "▶   自动游玩", lambda: self.launch(True), 144, 41,
@@ -197,26 +200,6 @@ class ControlPanel:
                              ("#FFE8ED", "#FFD3DC", "#BD284A"))
         self.cancel.pack(side="right")
         self.cancel.enabled = False
-        options = tk.Frame(box, bg=PAPER)
-        options.grid(row=2, column=0, columnspan=3, sticky="ew", padx=4, pady=3)
-        self.ten_box = tk.Checkbutton(options, text="开启十倍解救", variable=self.tenfold,
-                                      bg=PAPER, activebackground=PAPER, fg=INK, font=font(13, True))
-        self.ten_box.pack(side="left")
-        self.cost = tk.Label(options, bg=PAPER, font=font(12), fg="#A35800")
-        self.cost.pack(side="left", padx=6)
-        self.tenfold.trace_add("write", self.show_cost)
-        self.rounds.trace_add("write", self.show_cost)
-        self.show_cost()
-
-    def show_cost(self, *_):
-        n = self.rounds.get()
-        count = int(n) if n.isdecimal() and len(n) <= 2 else 0
-        if self.tenfold.get() and 1 <= count <= 50:
-            total = 27000 * count + 3000 * (count - 1)
-            text = f"每盘 27000 · 每步 10 次 · 含重置共 {total:,} 绑定点券 · 折算 {count*10} 局"
-        else:
-            text = "每次重置 3000 绑定点券" if count > 1 else "自动游玩时尝试领取每日 5 次"
-        self.cost.configure(text=text)
 
     def summary(self):
         box = self.card(82)
@@ -355,7 +338,7 @@ class ControlPanel:
                 raise ValueError("请选择游戏窗口。")
             n = int(self.rounds.get()) if self.rounds.get().isdecimal() else 0
             if not 1 <= n <= 50:
-                raise ValueError("通关局数需要填写 1 到 50 的整数。")
+                raise ValueError("目标通关局数需要填写 1 到 50 的整数。")
             labels = target_labels(load_target_images())
         except (OSError, ValueError) as exc:
             self.log(str(exc), "异常")

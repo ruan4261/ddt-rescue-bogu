@@ -1,9 +1,7 @@
 """Computer-vision parsing for the fixed 7x7 Rescue Bogu panel.
 
 The game renders target names as pictures, so target recognition uses image
-templates and color histograms instead of character OCR. The classifier chooses
-the best of the seven visual classes; the UI exposes low-confidence cells for
-manual correction, and a failed click verification stops the play loop.
+templates and color histograms. Ice detection uses the crystal rim and edges.
 """
 
 from __future__ import annotations
@@ -117,6 +115,9 @@ class GameVision:
                 raise RuntimeError(f"missing or unreadable target template: {path}")
             templates[target] = image
         self.templates = templates
+        self._ice_rim = self._read_image(self.asset_dir / "ui" / "ice_rim.png")
+        if self._ice_rim is None:
+            raise RuntimeError("missing ice rim template")
         self._focus_overlay_template = self._read_image(
             self.asset_dir / "ui" / "inactive_focus_prompt.png"
         )
@@ -172,9 +173,11 @@ class GameVision:
                 ice_density = self._ice_edge_density(self._cell_crop(frame, row, col, sx, sy))
                 ice_densities.append(ice_density)
                 line.append(target)
-                if ice_density < self.config.ice_min_top_center_edge_density:
+                if not self._is_frozen(search_crop, ice_density):
                     rescued_mask |= 1 << index
             rows.append(line)
+        if rescued_mask == (1 << BOARD_SIZE**2) - 1 and min(confidences) < 0.35:
+            raise VisionError("未能确认全部 49 个目标，等待通关画面稳定。")
         return BoardRead(Board.from_rows(rows), rescued_mask, tuple(confidences), tuple(ice_densities))
 
     def read_hint(self, frame) -> HintRead:
@@ -225,7 +228,8 @@ class GameVision:
             affected ^= bit
             row, col = divmod(index, BOARD_SIZE)
             core_crop = self._cell_crop(after, row, col, sx, sy)
-            if self._ice_edge_density(core_crop) < self.config.ice_min_top_center_edge_density:
+            search = self._cell_search_crop(after, row, col, sx, sy)
+            if not self._is_frozen(search, self._ice_edge_density(core_crop)):
                 changed.append(index)
         return tuple(changed)
 
@@ -338,6 +342,18 @@ class GameVision:
         gray = self._cv2.cvtColor(image, self._cv2.COLOR_BGR2GRAY)
         edges = self._cv2.Canny(gray, 60, 150)
         return float(self._np.count_nonzero(edges)) / edges.size
+
+    def _is_frozen(self, search, edge_density):
+        # Search with a few pixels of tolerance rather than assuming the sprite
+        # sits at the exact center. Ears and crowns also have strong edges.
+        cv = self._cv2
+        band = cv.resize(search, (65, 65))[:26]
+        score = float(cv.matchTemplate(band, self._ice_rim, cv.TM_CCOEFF_NORMED).max())
+        if score >= 0.60:
+            return True
+        if score <= 0.40:
+            return False
+        return edge_density >= self.config.ice_min_top_center_edge_density
 
     def _ice_edge_density(self, image) -> float:
         """Measure crystal edges in the top-center band of a cell.

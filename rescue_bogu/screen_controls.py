@@ -15,6 +15,8 @@ POINT_CHECK_ROI = (421, 323, 444, 348)
 BOUND_POINT_CHECK_ROI = (521, 323, 545, 348)
 CONFIRM_BUTTON_ROI = (383, 351, 468, 392)
 BUTTONS = {
+    "multiplier_1": (875, 430, 930, 456),
+    "multiplier_10": (875, 430, 930, 456),
     "claim": (821, 370, 917, 400),
     "ten_blue": (647, 420, 792, 462),
     "ten_cost": (404, 265, 453, 282),
@@ -85,9 +87,16 @@ class ScreenControls:
                 and self.matches(frame, "ten_ok"))
 
     def read_multiplier(self, frame) -> int | None:
-        """Read the yellow x, narrow 1 and optional enclosed 0, independently of button state."""
+        """Match the real label first. Highlights can open the top of the zero."""
         cv, np = self._cv2, self._np
-        crop = self._crop(frame, (875, 430, 930, 456))
+        roi = BUTTONS["multiplier_10"]
+        crop = self._crop(frame, roi)
+        if crop[:, :, 2].max() < 165:
+            return None  # Inactive window or modal dialog.
+        one = self._template_score(frame, roi, "multiplier_1")
+        ten = self._template_score(frame, roi, "multiplier_10")
+        if max(one, ten) >= 0.82 and abs(one - ten) >= 0.12:
+            return 10 if ten > one else 1
         b, g, r = cv.split(cv.resize(crop, (55, 26)))
         mask = ((r > 165) & (g > 130) & (b < 130)).astype(np.uint8)
         edges = np.diff(np.r_[0, mask.any(axis=0), 0].astype(int))
