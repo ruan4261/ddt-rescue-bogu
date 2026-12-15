@@ -1,427 +1,432 @@
-"""Simple Tkinter control panel for previewing and running the game solver."""
-
+"""Single-window desktop console for Rescue Bogu."""
 from __future__ import annotations
 
 from argparse import Namespace
+from collections import deque
+from datetime import datetime
+import os
 import queue
 import threading
-from pathlib import Path
 import tkinter as tk
-from tkinter import scrolledtext, ttk
+from tkinter import ttk
 
-from .desktop import DesktopWindow, WindowInfo, find_game_window, list_visible_windows
-from .model import BOARD_SIZE, Board, GameState, TargetType
+from . import __version__
+from .desktop import list_visible_windows
 from .play import run
-from .target_images import TARGET_IMAGE_DIR, load_target_images
-from .vision import GameVision
+from .planner import SearchCancelled
+from .target_images import load_target_images, target_labels
+
+BG = "#EDF2F8"
+PAPER = "#FFFFFF"
+INK = "#152945"
+MUTED = "#58708B"
+BLUE = "#185EE3"
+NAVY = "#102644"
+LINE = "#E0E8F2"
+FONT = "Microsoft YaHei UI"
+LOG_COLORS = {
+    "系统": MUTED, "识别": "#627A92", "建议": BLUE, "解救": "#007D6A",
+    "通关": "#007D6A", "分析": "#7252BE", "提醒": "#AD5D00", "异常": "#C32E4C",
+}
+
+
+def font(size=13, bold=False):
+    return (FONT, -size, "bold" if bold else "normal")
+
+
+def category(text):
+    if text.startswith("建议"):
+        return "建议"
+    if text.startswith("识别"):
+        return "识别"
+    if text.startswith("解救成功"):
+        return "解救"
+    if text.startswith("通关确认"):
+        return "通关"
+    if text.startswith("国王提示") or "排除 (" in text:
+        return "分析"
+    if any(word in text for word in ("重置", "已停止", "已变化", "点券")):
+        return "提醒"
+    return "系统"
+
+
+def rounded(c, x, y, w, h, radius, color):
+    r = min(radius, w / 2, h / 2)
+    return c.create_polygon(x+r,y, x+w-r,y, x+w,y, x+w,y+r, x+w,y+h-r,
+                     x+w,y+h, x+w-r,y+h, x+r,y+h, x,y+h, x,y+h-r,
+                     x,y+r, x,y, smooth=True, splinesteps=20, fill=color)
+
+
+class Button(tk.Canvas):
+    def __init__(self, parent, label, command, width=92, height=36,
+                 colors=("#EAF1FF", "#DCE8FF", BLUE)):
+        super().__init__(parent, width=width, height=height, bd=0, highlightthickness=0,
+                         bg=PAPER, takefocus=True)
+        self.command, self.label, self.colors = command, label, colors
+        self.enabled = True
+        self.hover = False
+        self.bind("<Configure>", self.draw)
+        self.bind("<Enter>", lambda e: self.highlight(True))
+        self.bind("<Leave>", lambda e: self.highlight(False))
+        self.bind("<FocusIn>", self.draw)
+        self.bind("<FocusOut>", self.draw)
+        self.bind("<ButtonRelease-1>", lambda e: self.invoke() if self.hover else None)
+        self.bind("<Return>", lambda e: self.invoke())
+        self.bind("<space>", lambda e: self.invoke())
+
+    def invoke(self):
+        if self.enabled:
+            self.command()
+
+    def highlight(self, value):
+        self.hover = value
+        self.draw()
+
+    def draw(self, event=None):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        base, hover, fg = self.colors if self.enabled else ("#F0F3F7", "#F0F3F7", "#9BAABD")
+        self.configure(cursor="hand2" if self.enabled else "", takefocus=self.enabled)
+        if self.tk.call("focus") == str(self):
+            rounded(self, 0, 0, w, h, 10, "#70B1FE")
+        rounded(self, 2, 2, w-4, h-4, 8, hover if self.hover else base)
+        self.create_text(w/2, h/2, text=self.label, font=font(13, True), fill=fg)
 
 
 class ControlPanel:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root):
         self.root = root
-        self.root.title("解救啵咕 · 自动游玩控制台")
-        self.root.geometry("1080x1050")
-        self.root.minsize(980, 920)
+        root.title(f"解救啵咕  ·  控制台  v{__version__}")
+        root.configure(bg=BG)
+        root.geometry(f"780x{min(710, max(520, root.winfo_screenheight()-100))}")
+        root.minsize(660, 500)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.events = queue.Queue()
+        self.running = False
+        self.stop = threading.Event()
+        self.windows = {}
+        self.history = deque(maxlen=1200)
+        self.metrics = {}
+        self.status = tk.StringVar(value="准备就绪")
+        self.rounds = tk.StringVar(value="1")
+        self.tenfold = tk.BooleanVar(value=False)
+        self.filter = tk.StringVar(value="全部")
+        self.setup_style()
+        self.header()
+        self.settings()
+        self.summary()
+        self.logs()
+        self.refresh()
+        root.after(60, self.poll)
 
-        self.window_choice = tk.StringVar(value="")
-        self.window_choices: list[WindowInfo] = []
-        self.target_image_paths: dict[TargetType, Path] = {}
-        self.target_image_error = ""
-        self._load_target_image_paths()
-        self.target_photos: list[tk.PhotoImage] = []
-        self.target_labels = [self._target_label(target) for target in TargetType]
-        self.status = tk.StringVar(value="就绪 · 默认只预览，不会点击")
-        self.events: queue.Queue[tuple[str, object]] = queue.Queue()
-        self.stop_event: threading.Event | None = None
-        self.worker: threading.Thread | None = None
-        self.state: GameState | None = None
-        self.cell_types: list[TargetType | None] = [None] * (BOARD_SIZE * BOARD_SIZE)
-        self.rescued_mask = 0
-        self.cell_confidences: tuple[float, ...] | None = None
-        self.state_loaded = False
-        self.round_count_var = tk.IntVar(value=1)
-        self.planner_mode_var = tk.StringVar(value="快速全盘模拟（自适应采样）")
+    def setup_style(self):
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure("TCombobox", padding=7, arrowsize=14, bordercolor=LINE,
+                        lightcolor=PAPER, darkcolor=PAPER, arrowcolor=MUTED)
+        style.map("TCombobox", fieldbackground=[("readonly", "#F5F8FC")],
+                  selectbackground=[("readonly", "#F5F8FC")],
+                  selectforeground=[("readonly", INK)], bordercolor=[("focus", BLUE)])
+        style.configure("TSpinbox", padding=7, arrowsize=14, foreground=INK,
+                        fieldbackground="#F5F8FC", bordercolor=LINE, arrowcolor=MUTED)
+        style.configure("Vertical.TScrollbar", arrowsize=11, troughcolor=PAPER,
+                        background="#CAD6E6", borderwidth=0, gripcount=0)
+        self.root.option_add("*TCombobox*Listbox.font", font())
 
-        self._build_widgets()
-        self._refresh_windows(log_result=False)
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.root.after(100, self._poll_events)
+    def header(self):
+        bar = tk.Canvas(self.root, height=76, bg=NAVY, highlightthickness=0)
+        bar.pack(fill="x")
+        def paint(e):
+            bar.delete("art")
+            x = e.width - 174
+            for dx, color in ((0, "#163559"), (-32, "#1A4066"), (-64, "#1D4C76")):
+                bar.create_polygon(x+dx,0, x+dx+30,0, x+dx-35,76, x+dx-65,76,
+                                   fill=color, tags="art")
+            for pts, color in [
+                ((25,28,45,15,65,28,45,39), "#A2F6FF"),
+                ((25,28,45,39,45,61,25,49), "#3BC6E5"),
+                ((65,28,45,39,45,61,65,49), "#3487FF"),
+                ((25,28,45,15,45,39), "#63DFEE"),
+                ((45,39,65,28,65,49), "#58ADFF"),
+            ]:
+                bar.create_polygon(*pts, fill=color, tags="art")
+            bar.create_text(81, 37, anchor="w", text="解救啵咕", fill="white", font=font(23, True), tags="art")
+            bar.create_text(190, 39, anchor="w", text=f"自动游玩控制台   v{__version__}", fill="#AFC8E7", font=font(13), tags="art")
+        bar.bind("<Configure>", paint)
+        self.badge = tk.Label(bar, textvariable=self.status, font=font(13, True),
+                              bg="#1C4160", fg="#74EDD7", padx=14, pady=6)
+        self.badge.place(relx=1, x=-22, rely=.5, anchor="e")
 
-    def _build_widgets(self) -> None:
-        outer = ttk.Frame(self.root, padding=14)
-        outer.pack(fill="both", expand=True)
+    def card(self, height=0):
+        expand = not height
+        canvas = tk.Canvas(self.root, bg=BG, highlightthickness=0, height=height)
+        canvas.pack(fill="both" if expand else "x", expand=expand, padx=18, pady=(13, 0))
+        panel = tk.Frame(canvas, bg=PAPER)
+        item = canvas.create_window(12, 10, window=panel, anchor="nw")
+        def layout(e):
+            canvas.delete("surface")
+            surface = rounded(canvas, 0, 0, e.width, e.height, 14, PAPER)
+            canvas.addtag_withtag("surface", surface)
+            canvas.tag_lower("surface")
+            canvas.itemconfigure(item, width=max(1, e.width-24), height=max(1, e.height-20))
+        canvas.bind("<Configure>", layout)
+        return panel
 
-        ttk.Label(outer, text="解救啵咕自动游玩", font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w")
-        ttk.Label(
-            outer,
-            text="先预览识别结果；确认窗口、提示和坐标正确后，再开始自动点击。",
-            wraplength=700,
-        ).pack(anchor="w", pady=(4, 12))
+    def settings(self):
+        box = self.card(170)
+        box.columnconfigure(0, weight=1)
+        for i, title in ((0, "游戏窗口"), (2, "通关局数")):
+            tk.Label(box, text=title, font=font(12, True), fg=MUTED, bg=PAPER).grid(
+                row=0, column=i, sticky="w", padx=6)
+        self.combo = ttk.Combobox(box, state="readonly", font=font(), width=25)
+        self.combo.grid(row=1, column=0, sticky="ew", padx=6, pady=4)
+        self.combo.bind("<<ComboboxSelected>>", lambda e: self.reset_metrics())
+        self.reload = Button(box, "刷新", self.refresh, 68)
+        self.reload.grid(row=1, column=1, padx=(0, 16))
+        self.spin = ttk.Spinbox(box, from_=1, to=50, width=8, justify="center",
+                                textvariable=self.rounds, font=font(14, True))
+        self.spin.grid(row=1, column=2, padx=6)
+        row = tk.Frame(box, bg=PAPER)
+        row.grid(row=3, column=0, columnspan=3, sticky="ew", padx=4, pady=(5, 0))
+        self.preview = Button(row, "预览下一步", lambda: self.launch(False), 124, 41)
+        self.preview.pack(side="left")
+        self.play = Button(row, "▶   自动游玩", lambda: self.launch(True), 144, 41,
+                           (BLUE, "#134DC2", PAPER))
+        self.play.pack(side="left", padx=6)
+        self.cancel = Button(row, "■   停止", self.request_stop, 94, 41,
+                             ("#FFE8ED", "#FFD3DC", "#BD284A"))
+        self.cancel.pack(side="right")
+        self.cancel.enabled = False
+        options = tk.Frame(box, bg=PAPER)
+        options.grid(row=2, column=0, columnspan=3, sticky="ew", padx=4, pady=3)
+        self.ten_box = tk.Checkbutton(options, text="开启十倍解救", variable=self.tenfold,
+                                      bg=PAPER, activebackground=PAPER, fg=INK, font=font(13, True))
+        self.ten_box.pack(side="left")
+        self.cost = tk.Label(options, bg=PAPER, font=font(12), fg="#A35800")
+        self.cost.pack(side="left", padx=6)
+        self.tenfold.trace_add("write", self.show_cost)
+        self.rounds.trace_add("write", self.show_cost)
+        self.show_cost()
 
-        self._build_target_gallery(outer)
+    def show_cost(self, *_):
+        n = self.rounds.get()
+        count = int(n) if n.isdecimal() and len(n) <= 2 else 0
+        if self.tenfold.get() and 1 <= count <= 50:
+            total = 27000 * count + 3000 * (count - 1)
+            text = f"每盘 27000 · 每步 10 次 · 含重置共 {total:,} 绑定点券 · 折算 {count*10} 局"
+        else:
+            text = "每次重置 3000 绑定点券" if count > 1 else "自动游玩时尝试领取每日 5 次"
+        self.cost.configure(text=text)
 
-        settings = ttk.LabelFrame(outer, text="运行设置", padding=10)
-        settings.pack(fill="x")
-        settings.columnconfigure(1, weight=1)
-        ttk.Label(settings, text="游戏窗口 / PID / HWND").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
-        self.window_combo = ttk.Combobox(settings, textvariable=self.window_choice, state="readonly")
-        self.window_combo.grid(row=0, column=1, sticky="ew", pady=4)
-        ttk.Button(settings, text="刷新窗口", command=self._refresh_windows).grid(row=0, column=2, padx=(8, 0), pady=4)
-        ttk.Label(settings, text="自动通关局数").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Spinbox(settings, from_=1, to=50, textvariable=self.round_count_var, width=8).grid(
-            row=1, column=1, sticky="w", pady=4
-        )
-        ttk.Label(settings, text="解法").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Combobox(
-            settings,
-            textvariable=self.planner_mode_var,
-            values=("快速全盘模拟（自适应采样）", "全局精确（可能耗时很久）"),
-            state="readonly",
-            width=32,
-        ).grid(row=2, column=1, sticky="w", pady=4)
+    def summary(self):
+        box = self.card(82)
+        for i, (key, text) in enumerate([("round","已通关 / 目标"), ("step","本局操作"), ("cleared","已去冰"),
+                                         ("hint","解救提示"), ("position","建议落点"), ("target","格子类型")]):
+            box.columnconfigure(i, weight=1, uniform="stats")
+            cell = tk.Frame(box, bg=PAPER)
+            cell.grid(row=0, column=i, sticky="ew", pady=3)
+            if i:
+                tk.Frame(cell, bg=LINE, width=1).pack(side="left", fill="y", pady=4)
+            tk.Label(cell, text=text, font=font(12), fg=MUTED, bg=PAPER).pack()
+            var = self.metrics[key] = tk.StringVar(value="—")
+            tk.Label(cell, textvariable=var, font=font(17, True), bg=PAPER,
+                     fg=BLUE if key in ("hint","position") else INK).pack(pady=(4, 0))
 
-        state_frame = ttk.LabelFrame(outer, text="棋盘状态表（双击格子修改目标类型/解救状态）", padding=8)
-        state_frame.pack(fill="x", pady=(10, 0))
-        columns = tuple(f"c{col}" for col in range(BOARD_SIZE))
-        self.state_table = ttk.Treeview(state_frame, columns=columns, show="tree headings", height=BOARD_SIZE, selectmode="browse")
-        self.state_table.heading("#0", text="行")
-        self.state_table.column("#0", width=58, minwidth=58, stretch=False, anchor="center")
-        for col, column in enumerate(columns):
-            self.state_table.heading(column, text=f"第{col + 1}列")
-            self.state_table.column(column, width=118, minwidth=92, stretch=True, anchor="center")
-        self.state_table.pack(fill="x", expand=True)
-        self.state_table.bind("<Double-1>", self._edit_cell)
-        self._render_state_table()
+    def reset_metrics(self):
+        for value in self.metrics.values():
+            value.set("—")
 
-        controls = ttk.Frame(outer)
-        controls.pack(fill="x", pady=12)
-        self.read_board_button = ttk.Button(controls, text="读取棋盘", command=self._read_board_from_window)
-        self.read_board_button.pack(side="left")
-        self.preview_button = ttk.Button(controls, text="预览下一步", command=self._start_preview)
-        self.preview_button.pack(side="left", padx=(8, 0))
-        self.play_button = ttk.Button(controls, text="自动游玩", command=self._start_play)
-        self.play_button.pack(side="left", padx=8)
-        self.stop_button = ttk.Button(controls, text="停止求解/游玩", command=self._request_stop, state="disabled")
-        self.stop_button.pack(side="left")
-        ttk.Label(controls, textvariable=self.status).pack(side="right", padx=4)
+    def logs(self):
+        box = self.card()
+        bar = tk.Frame(box, bg=PAPER)
+        bar.pack(fill="x", padx=5, pady=(0, 7))
+        tk.Label(bar, text="运行日志", font=font(16, True), fg=INK, bg=PAPER).pack(side="left", padx=(0,16))
+        for label in ("全部", "关键", "异常"):
+            tk.Radiobutton(bar, text=label, indicatoron=False, value=label, variable=self.filter,
+                           command=self.render, fg=BLUE, bg=PAPER, font=font(12, True),
+                           selectcolor="#E8F0FF", activebackground="#EDF3FF", bd=0, padx=11,
+                           pady=5, cursor="hand2", highlightthickness=0).pack(side="left")
+        Button(bar, "清空", self.clear, 60, 32, (PAPER, BG, MUTED)).pack(side="right")
+        self.copy_btn = Button(bar, "复制日志", self.copy, 86, 32)
+        self.copy_btn.pack(side="right")
+        tk.Frame(box, bg=LINE, height=1).pack(fill="x", padx=5)
+        scroll = ttk.Scrollbar(box)
+        scroll.pack(side="right", fill="y", pady=6)
+        self.view = tk.Text(box, bg=PAPER, fg=INK, font=font(14), wrap="char", relief="flat",
+                            state="disabled", padx=6, pady=10, bd=0, highlightthickness=0,
+                            selectbackground="#CFE3FF", spacing2=4, yscrollcommand=scroll.set,
+                            height=1, width=1, tabs=(78, 130))
+        self.view.pack(fill="both", expand=True, pady=(4,0))
+        scroll.configure(command=self.view.yview)
+        self.view.tag_configure("clock", font=("Consolas", -13), foreground="#7588A0")
+        self.view.tag_configure("body", lmargin2=130)
+        for kind, color in LOG_COLORS.items():
+            self.view.tag_configure(kind, foreground=color, font=font(13, True))
+        self.footer = tk.StringVar()
+        tk.Label(self.root, textvariable=self.footer, bg=BG, fg=MUTED, font=font(12),
+                 anchor="w").pack(fill="x", padx=23, pady=8)
 
-        notice = ttk.LabelFrame(outer, text="操作范围", padding=9)
-        notice.pack(fill="x", pady=(0, 10))
-        ttk.Label(
-            notice,
-            text="快速模式每步求解目标为 2 秒内，截图和动画等待另计。已有连线只差一格时，预览会说明哪些落点因其他同类格能推进更多有效连线而被排除。国王提示下可对比十字和单格。估值包含本步，不保证全局最优。全局精确模式不限时。截图和点击前会激活所选窗口，遇到失焦遮罩会停止。继续下一局时，仅在费用为 3000、‘点券’未勾选且‘绑定点券’已勾选时自动确认重置。不会更改复选项、购买救援次数或开启十倍。",
-            wraplength=900,
-        ).pack(anchor="w")
+    def insert(self, entry):
+        stamp, kind, message = entry
+        mode = self.filter.get()
+        if mode == "关键" and kind in ("系统", "分析", "识别"):
+            return
+        if mode == "异常" and kind not in ("异常", "提醒"):
+            return
+        self.view.insert("end", stamp+"\t", ("clock", "body"))
+        self.view.insert("end", kind+"\t", kind)
+        for i, line in enumerate(message.splitlines()):
+            if i:
+                self.view.insert("end", "\n\t\t", "body")
+            tags = ["body"]
+            if kind in ("异常", "建议", "通关") and not i:
+                tags.append(kind)
+            self.view.insert("end", line, tags)
+        self.view.insert("end", "\n\n")
 
-        log_frame = ttk.LabelFrame(outer, text="识别与操作日志", padding=8)
-        log_frame.pack(fill="both", expand=True)
-        self.log_view = scrolledtext.ScrolledText(log_frame, height=8, wrap="word", state="disabled")
-        self.log_view.pack(fill="both", expand=True)
+    def log(self, message, kind=None):
+        if len(self.history) == self.history.maxlen:
+            for _ in range(200):
+                self.history.popleft()
+            self.render()
+        entry = (datetime.now().strftime("%H:%M:%S"), kind or category(message), message.strip())
+        self.history.append(entry)
+        follow = self.view.yview()[1] >= .99
+        self.view.configure(state="normal")
+        self.insert(entry)
+        self.view.configure(state="disabled")
+        if follow:
+            self.view.see("end")
+        self.footer.set(f"最近更新  {entry[0]}     ·     {len(self.history)} 条记录")
 
-    def _make_args(self, play: bool) -> Namespace:
-        selected = self._selected_window()
-        if not self.state_loaded and (
-            any(target is not None for target in self.cell_types) or self.rescued_mask
-        ):
-            raise ValueError("棋盘表有未完成的手动设置；请先读取棋盘或填写全部 49 格后再运行。")
-        return Namespace(
-            window_title=selected.title,
-            window_pid=selected.pid,
-            window_handle=selected.hwnd,
-            play=play,
-            state_override=self.state if self.state_loaded else None,
-            target_labels={int(target): self._target_label(target) for target in TargetType},
-            rounds=int(self.round_count_var.get()),
-            exact_planner=self.planner_mode_var.get().startswith("全局精确"),
-            poll_interval=0.25,
-            verify_timeout=2.5,
-            startup_timeout=5.0,
-        )
+    def render(self):
+        self.view.configure(state="normal")
+        self.view.delete("1.0", "end")
+        for entry in self.history:
+            self.insert(entry)
+        self.view.configure(state="disabled")
+        self.view.see("end")
 
-    def _selected_window(self) -> WindowInfo:
-        selected = next((window for window in self.window_choices if window.label == self.window_choice.get()), None)
-        if selected is None:
-            raise ValueError("没有选中游戏窗口。请先打开小游戏窗口，再点“刷新窗口”并选择对应标题/PID/HWND。")
-        return selected
+    def clear(self):
+        self.history.clear()
+        self.render()
+        self.footer.set("日志已清空")
 
-    def _load_target_image_paths(self) -> None:
+    def copy(self):
+        text = self.view.get("1.0", "end-1c").strip()
+        if text:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.footer.set("已复制当前筛选的日志")
+
+    def refresh(self):
+        old = self.combo.get()
         try:
-            self.target_image_paths = load_target_images()
-            self.target_image_error = ""
+            self.windows = {w.label: w for w in list_visible_windows() if w.pid != os.getpid()}
+        except Exception as exc:
+            self.log(f"刷新失败。{exc}", "异常")
+            return
+        self.combo.configure(values=list(self.windows))
+        chosen = old if old in self.windows else next(
+            (key for key, w in self.windows.items() if w.title in ("萨摩耶超白", "萨摩亚超白")), "")
+        self.combo.set(chosen)
+        if chosen != old:
+            self.reset_metrics()
+        if chosen:
+            self.log(f"已选中 {self.windows[chosen].title}，可预览下一步。")
+        else:
+            self.log("请从列表选择游戏窗口，或打开小游戏后点击刷新。", "提醒")
+
+    def busy(self, running):
+        self.running = running
+        for btn in (self.preview, self.play, self.reload, self.cancel):
+            btn.enabled = running if btn is self.cancel else not running
+            btn.draw()
+        self.combo.configure(state="disabled" if running else "readonly")
+        self.spin.configure(state="disabled" if running else "normal")
+        self.ten_box.configure(state="disabled" if running else "normal")
+
+    def launch(self, play):
+        if self.running:
+            return
+        try:
+            w = self.windows.get(self.combo.get())
+            if not w:
+                raise ValueError("请选择游戏窗口。")
+            n = int(self.rounds.get()) if self.rounds.get().isdecimal() else 0
+            if not 1 <= n <= 50:
+                raise ValueError("通关局数需要填写 1 到 50 的整数。")
+            labels = target_labels(load_target_images())
         except (OSError, ValueError) as exc:
-            self.target_image_paths = {}
-            self.target_image_error = str(exc)
-
-    def _target_label(self, target: TargetType) -> str:
-        path = self.target_image_paths.get(target)
-        return path.stem if path is not None else f"图样 {chr(65 + int(target))}"
-
-    def _build_target_gallery(self, parent: ttk.Frame) -> None:
-        gallery = ttk.LabelFrame(parent, text=f"七种目标图样（可在根目录“{TARGET_IMAGE_DIR.name}”中重命名图片）", padding=8)
-        gallery.pack(fill="x", pady=(0, 10))
-        self.gallery_cards = ttk.Frame(gallery)
-        self.gallery_cards.pack(fill="x")
-        self._render_target_gallery()
-        ttk.Button(gallery, text="重新读取图样文件名", command=self._refresh_target_images).pack(anchor="e", padx=4, pady=(6, 0))
-
-    def _render_target_gallery(self) -> None:
-        for child in self.gallery_cards.winfo_children():
-            child.destroy()
-        self.target_photos.clear()
-        for index, target in enumerate(TargetType):
-            card = ttk.Frame(self.gallery_cards, padding=4)
-            card.grid(row=0, column=index, sticky="nsew", padx=2)
-            self.gallery_cards.columnconfigure(index, weight=1, uniform="target")
-            image_path = self.target_image_paths.get(target, Path(__file__).with_name("assets") / f"{target.asset_key}.png")
-            photo = tk.PhotoImage(file=str(image_path)).zoom(2, 2)
-            self.target_photos.append(photo)
-            ttk.Label(card, image=photo).pack(pady=(3, 5))
-            ttk.Label(card, text=self._target_label(target), wraplength=112, justify="center").pack(fill="x")
-
-    def _refresh_target_images(self) -> None:
-        self._load_target_image_paths()
-        self._render_target_gallery()
-        self.target_labels = [self._target_label(target) for target in TargetType]
-        self._render_state_table()
-        if self.target_image_error:
-            self.status.set(self.target_image_error)
-            self._append_log(f"图样目录读取失败：{self.target_image_error}")
-        else:
-            self.status.set("已按图样文件名更新类别名称。")
-            self._append_log("已按图样文件名更新类别名称。")
-
-    def _read_board_from_window(self) -> None:
-        if self.worker is not None and self.worker.is_alive():
-            self.status.set("请等当前任务结束后再读取棋盘。")
+            self.log(str(exc), "异常")
             return
+        args = Namespace(window_title=w.title, window_pid=w.pid, window_handle=w.hwnd,
+                         play=play, rounds=n, tenfold=play and self.tenfold.get(),
+                         target_labels=labels, exact_planner=False,
+                         poll_interval=0.25, verify_timeout=2.5, startup_timeout=5.0)
+        self.stop = threading.Event()
+        self.busy(True)
+        self.reset_metrics()
+        self.filter.set("全部")
+        self.render()
+        self.status.set("连接窗口")
+        self.badge.configure(fg="#74EDD7")
+        self.log(f"开始自动游玩，目标 {n} 局。" if play else "开始预览，本次不会点击。")
+        threading.Thread(target=self.worker, args=(args,), daemon=True).start()
+
+    def worker(self, args):
         try:
-            selected = self._selected_window()
-            info = find_game_window(selected.title, pid=selected.pid, hwnd=selected.hwnd)
-            frame = DesktopWindow(info).capture()
-            read = GameVision().read_board(frame)
-            self.cell_confidences = read.target_confidences
-            self._apply_state(GameState(read.board, read.rescued_mask))
-            low = sum(score < 0.45 for score in read.target_confidences)
-            self.status.set(f"已读取 7×7 棋盘；低置信度格 {low} 个，可双击表格手动修正。")
-            self._append_log(f"棋盘已读取：已解救 {read.rescued_mask.bit_count()} 格，低置信度 {low} 格。")
+            run(args, log=lambda text: self.events.put(("log", text)), stop_event=self.stop,
+                on_progress=lambda data: self.events.put(("progress", data)))
+            self.events.put(("done", "任务结束" if args.play else "预览完成"))
+        except SearchCancelled:
+            self.events.put(("done", "已停止"))
         except Exception as exc:
-            self.status.set(f"读取失败：{exc}")
-            self._append_log(f"读取棋盘失败：{exc}")
-
-    def _apply_state(self, state: object) -> None:
-        if not isinstance(state, GameState):
-            return
-        self.state = state
-        self.cell_types = list(state.board.cells)
-        self.rescued_mask = state.rescued_mask
-        self.state_loaded = True
-        self._render_state_table()
-
-    def _render_state_table(self) -> None:
-        for item in self.state_table.get_children(""):
-            self.state_table.delete(item)
-        for row in range(BOARD_SIZE):
-            values = []
-            for col in range(BOARD_SIZE):
-                index = row * BOARD_SIZE + col
-                target = self.cell_types[index]
-                if target is None:
-                    status = "已救" if self.rescued_mask & (1 << index) else "待救"
-                    values.append(f"未读取 · {status}")
-                    continue
-                rescued = bool(self.rescued_mask & (1 << index))
-                status = "已救" if rescued else "待救"
-                low_confidence = (
-                    self.cell_confidences is not None
-                    and index < len(self.cell_confidences)
-                    and self.cell_confidences[index] < 0.45
-                )
-                mark = "? " if low_confidence else ""
-                values.append(f"{mark}{self._target_label(target)} · {status}")
-            self.state_table.insert("", "end", iid=f"r{row}", text=f"第{row + 1}行", values=tuple(values))
-
-    def _edit_cell(self, event) -> None:
-        if self.worker is not None and self.worker.is_alive():
-            return
-        if self.state_table.identify_region(event.x, event.y) != "cell":
-            return
-        row_id = self.state_table.identify_row(event.y)
-        column_id = self.state_table.identify_column(event.x)
-        if not row_id or not column_id or column_id == "#0":
-            return
-        row = int(row_id[1:])
-        col = int(column_id[1:]) - 1
-        index = row * BOARD_SIZE + col
-        current_type = self.cell_types[index] or TargetType.BLUE_HELMET_RED_STRIPE
-        is_rescued = bool(self.rescued_mask & (1 << index))
-
-        dialog = tk.Toplevel(self.root)
-        dialog.title(f"编辑第 {row + 1} 行、第 {col + 1} 列")
-        dialog.transient(self.root)
-        dialog.resizable(False, False)
-        body = ttk.Frame(dialog, padding=14)
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, text="目标外观类别").grid(row=0, column=0, sticky="w", pady=5)
-        type_var = tk.StringVar(value=self._target_label(current_type))
-        type_box = ttk.Combobox(body, textvariable=type_var, values=self.target_labels, state="readonly", width=24)
-        type_box.grid(row=0, column=1, sticky="ew", padx=(10, 0), pady=5)
-        ttk.Label(body, text="格子状态").grid(row=1, column=0, sticky="w", pady=5)
-        rescued_var = tk.StringVar(value="已解救" if is_rescued else "待解救")
-        ttk.Combobox(body, textvariable=rescued_var, values=("待解救", "已解救"), state="readonly", width=24).grid(
-            row=1, column=1, sticky="ew", padx=(10, 0), pady=5
-        )
-
-        def save() -> None:
-            target = next((candidate for candidate in TargetType if self._target_label(candidate) == type_var.get()), None)
-            if target is None:
-                return
-            self.cell_types[index] = target
-            mask = self.rescued_mask
-            if rescued_var.get() == "已解救":
-                mask |= 1 << index
-            else:
-                mask &= ~(1 << index)
-            if self.cell_confidences is not None:
-                confidence_copy = list(self.cell_confidences)
-                confidence_copy[index] = 1.0
-                self.cell_confidences = tuple(confidence_copy)
-            self._rebuild_state(mask)
-            self._append_log(f"已手动修改 ({row + 1},{col + 1})：{self._target_label(target)} · {rescued_var.get()}。")
-            dialog.destroy()
-
-        buttons = ttk.Frame(body)
-        buttons.grid(row=2, column=0, columnspan=2, sticky="e", pady=(10, 0))
-        ttk.Button(buttons, text="取消", command=dialog.destroy).pack(side="right")
-        ttk.Button(buttons, text="保存", command=save).pack(side="right", padx=(0, 8))
-        dialog.grab_set()
-
-    def _rebuild_state(self, rescued_mask: int | None = None) -> None:
-        if rescued_mask is not None:
-            self.rescued_mask = rescued_mask
-        if any(target is None for target in self.cell_types):
-            self.state_loaded = False
-            self.state = None
-        else:
-            mask = self.rescued_mask
-            moves = self.state.moves if self.state is not None else 0
-            self.state = GameState(Board(tuple(self.cell_types)), mask, moves)
-            self.state_loaded = True
-        self._render_state_table()
-
-    def _start_preview(self) -> None:
-        self._launch(play=False)
-
-    def _start_play(self) -> None:
-        self._launch(play=True)
-
-    def _refresh_windows(self, log_result: bool = True) -> None:
-        try:
-            windows = list_visible_windows()
-        except Exception as exc:
-            self.status.set(f"窗口枚举失败：{exc}")
-            return
-        self.window_choices = windows
-        labels = [window.label for window in windows]
-        self.window_combo.configure(values=labels)
-        current = self.window_choice.get()
-        if current in labels:
-            selected_label = current
-        else:
-            preferred = next((window for window in windows if window.title == "萨摩耶超白"), None)
-            selected_label = preferred.label if preferred else ""
-        self.window_choice.set(selected_label)
-        if not windows:
-            message = "未发现尺寸合适的可见窗口；请打开小游戏窗口后点“刷新窗口”。"
-            self.status.set(message)
-            if log_result:
-                self._append_log(message)
-        else:
-            selected = next((window for window in windows if window.label == selected_label), None)
-            summary = f"发现 {len(windows)} 个游戏尺寸窗口。"
-            if selected:
-                summary += f" 当前选择：{selected.label}，尺寸 {selected.width}x{selected.height}。"
-            self.status.set(summary)
-            if log_result:
-                self._append_log(summary)
-
-    def _launch(self, play: bool) -> None:
-        if self.worker is not None and self.worker.is_alive():
-            return
-        try:
-            args = self._make_args(play)
-            if not 1 <= args.rounds <= 50:
-                raise ValueError("自动通关局数需要在 1 到 50 之间")
-        except (ValueError, RuntimeError, tk.TclError) as exc:
-            self.status.set(f"设置错误：{exc}")
-            return
-
-        self.stop_event = threading.Event()
-        solving = "全局精确求解" if args.exact_planner else "快速策略计算"
-        self.status.set(f"正在{solving}…")
-        self.preview_button.configure(state="disabled")
-        self.play_button.configure(state="disabled")
-        self.stop_button.configure(state="normal")
-        action = "预览下一步（不会点击）" if not play else f"自动游玩，目标 {args.rounds} 局"
-        self._append_log(f"开始{action}；策略={self.planner_mode_var.get()}。")
-        self.worker = threading.Thread(target=self._worker_main, args=(args, self.stop_event), daemon=True)
-        self.worker.start()
-
-    def _worker_main(self, args: Namespace, stop_event: threading.Event) -> None:
-        try:
-            run(
-                args,
-                log=lambda message: self.events.put(("log", message)),
-                stop_event=stop_event,
-                on_state=lambda state: self.events.put(("state", state)),
-            )
-            self.events.put(("done", "预览完成" if not args.play else "自动任务结束"))
-        except Exception as exc:  # keep UI responsive and report the failure
             self.events.put(("error", str(exc)))
 
-    def _request_stop(self) -> None:
-        if self.stop_event is not None:
-            self.stop_event.set()
-            self.status.set("正在停止求解；不会执行下一次点击…")
-            self.stop_button.configure(state="disabled")
+    def request_stop(self):
+        self.stop.set()
+        self.status.set("正在停止")
+        self.cancel.enabled = False
+        self.cancel.draw()
 
-    def _poll_events(self) -> None:
+    def poll(self):
         try:
             while True:
-                kind, message = self.events.get_nowait()
-                if kind == "log":
-                    self._append_log(str(message))
-                elif kind == "state":
-                    self._apply_state(message)
-                elif kind == "done":
-                    self.status.set(str(message))
-                    self._set_idle()
-                elif kind == "error":
-                    self._append_log(f"已停止：{message}")
-                    status = "已取消求解/游玩" if "求解已取消" in str(message) else "已停止 · 请检查窗口/模板或识别置信度"
-                    self.status.set(status)
-                    self._set_idle()
+                event, value = self.events.get_nowait()
+                if event == "log":
+                    self.log(value)
+                elif event == "progress":
+                    for key, data in value.items():
+                        if key == "status":
+                            if not self.stop.is_set():
+                                self.status.set(data)
+                        else:
+                            suffix = {"cleared": " / 49", "step": " 步"}.get(key, "")
+                            self.metrics[key].set(f"{data}{suffix}")
+                else:
+                    self.busy(False)
+                    if event == "error":
+                        self.status.set("运行异常")
+                        self.badge.configure(fg="#FFACB8")
+                        self.filter.set("全部")
+                        self.render()
+                        self.log(value, "异常")
+                    elif self.stop.is_set():
+                        self.status.set("已停止")
+                        self.log("已停止操作。", "提醒")
+                    else:
+                        self.status.set(value)
         except queue.Empty:
             pass
-        self.root.after(100, self._poll_events)
+        self.root.after(60, self.poll)
 
-    def _set_idle(self) -> None:
-        self.preview_button.configure(state="normal")
-        self.play_button.configure(state="normal")
-        self.stop_button.configure(state="disabled")
-
-    def _append_log(self, message: str) -> None:
-        self.log_view.configure(state="normal")
-        self.log_view.insert("end", message.rstrip() + "\n\n")
-        self.log_view.see("end")
-        self.log_view.configure(state="disabled")
-
-    def _on_close(self) -> None:
-        if self.stop_event is not None:
-            self.stop_event.set()
+    def close(self):
+        self.stop.set()
         self.root.destroy()
 
 
-def main() -> None:
+def main():
     root = tk.Tk()
     ControlPanel(root)
     root.mainloop()

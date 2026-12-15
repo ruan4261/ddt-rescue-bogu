@@ -129,94 +129,52 @@ def _validate_planned_move(
     return selected_type
 
 
-def _read_initial_frame(window, vision, args, state_override=None):
-    deadline = time.monotonic() + args.startup_timeout
-    last_error: Exception | None = None
-    previous_clue = None
-    stable_hint_frames = 0
-    while True:
-        frame = window.capture()
-        try:
-            board_read = None if state_override is not None else vision.read_board(frame)
-            hint_read = vision.read_hint(frame)
-            if not hint_read.confident:
-                raise VisionError(
-                    "右上角解救目标识别置信度不足 "
-                    f"(top={hint_read.confidence:.3f}, gap={hint_read.margin:.3f})"
-                )
-            if hint_read.clue == previous_clue:
-                stable_hint_frames += 1
-            else:
-                previous_clue = hint_read.clue
-                stable_hint_frames = 1
-            if stable_hint_frames < 2:
-                if time.monotonic() >= deadline:
-                    raise VisionError("右上角解救目标未稳定")
-                time.sleep(args.poll_interval)
-                continue
-            state = state_override if state_override is not None else GameState(board_read.board, board_read.rescued_mask)
-            return frame, state, hint_read, board_read
-        except VisionError as exc:
-            last_error = exc
-            previous_clue = None
-            stable_hint_frames = 0
-            if time.monotonic() >= deadline:
-                raise VisionError(f"无法稳定识别当前界面：{last_error}") from exc
-            time.sleep(0.25)
+def _snapshot_key(state, hint):
+    # The appearance of a cleared tile changes. Its class no longer matters.
+    frozen = tuple(t for i, t in enumerate(state.board.cells) if not state.is_rescued(i))
+    return state.rescued_mask, frozen, hint.clue
 
 
-def _read_action_hint(
-    window,
-    vision,
-    timeout: float,
-    poll_interval: float,
-    settle_for: float | None = None,
-):
-    """Read the live prompt immediately before planning an action.
+def _check_stop(stop_event):
+    if stop_event is not None and stop_event.is_set():
+        raise SearchCancelled("已停止操作。")
 
-    The prompt can refresh after the clicked cell loses its ice, so a hint
-    captured during click verification must never be carried into the next
-    planning step. Require consecutive confident readings and allow the game
-    animation a short settling period before accepting the current prompt.
-    """
 
+def _read_live(window, vision, args, stop_event, settle=0.0):
+    """Read the complete position and clue together on two stable frames."""
     started = time.monotonic()
-    deadline = started + timeout
-    if settle_for is None:
-        settle_for = max(0.5, poll_interval * 2)
-    previous_clue = None
-    stable_frames = 0
-    last_error: Exception | None = None
-    while time.monotonic() < deadline:
+    previous = None
+    detail = "棋盘或提示仍在变化"
+    while time.monotonic() - started < args.startup_timeout:
+        _check_stop(stop_event)
         frame = window.capture()
         try:
             hint = vision.read_hint(frame)
             if not hint.confident:
                 raise VisionError(
-                    "右上角解救目标识别置信度不足 "
-                    f"(top={hint.confidence:.3f}, gap={hint.margin:.3f})"
+                    f"解救目标不明确（图像分 {hint.confidence:.3f}，分差 {hint.margin:.3f}）"
                 )
-            if hint.clue == previous_clue:
-                stable_frames += 1
-            else:
-                previous_clue = hint.clue
-                stable_frames = 1
-            if stable_frames >= 2 and time.monotonic() - started >= settle_for:
-                return frame, hint
+            read = vision.read_board(frame)
+            state = GameState(read.board, read.rescued_mask)
+            key = _snapshot_key(state, hint)
+            if key == previous and time.monotonic() - started >= settle:
+                _check_stop(stop_event)
+                return frame, state, hint
+            previous = key
+            detail = "棋盘或提示仍在变化"
         except VisionError as exc:
-            last_error = exc
-            previous_clue = None
-            stable_frames = 0
-        time.sleep(poll_interval)
-    detail = f"：{last_error}" if last_error is not None else ""
-    raise VisionError(f"动作前未能稳定识别右上角解救目标{detail}；没有点击棋盘。")
+            previous = None
+            detail = str(exc)
+        time.sleep(args.poll_interval)
+    raise VisionError(f"无法稳定读取游戏画面。{detail}")
 
 
-def _wait_for_full_rescue(window, vision, timeout: float, poll_interval: float):
+def _wait_for_full_rescue(window, vision, timeout: float, poll_interval: float, stop_event):
     deadline = time.monotonic() + timeout
     stable = 0
     latest = None
     while time.monotonic() < deadline:
+        _check_stop(stop_event)
         frame = window.capture()
         read = vision.read_board(frame)
         if read.rescued_mask == FULL_MASK:
@@ -230,7 +188,8 @@ def _wait_for_full_rescue(window, vision, timeout: float, poll_interval: float):
     raise VisionError("已形成胜利连线，但没有在时限内确认49格都已去冰；为避免误重置，已停止。")
 
 
-def _reset_and_load_round(window, vision, controls, args, log):
+def _reset_and_load_round(window, vision, controls, args, log, stop_event):
+    _check_stop(stop_event)
     reset_x, reset_y = vision.scaled_point(vision.config.reset_button_point)
     window.click(reset_x, reset_y)
     log("已确认棋盘49格全部去冰；点击“重置区域”，等待费用确认框。")
@@ -238,6 +197,7 @@ def _reset_and_load_round(window, vision, controls, args, log):
     deadline = time.monotonic() + max(8.0, args.startup_timeout)
     dialog = None
     while time.monotonic() < deadline:
+        _check_stop(stop_event)
         frame = window.capture()
         try:
             dialog = controls.read_reset_dialog(frame)
@@ -252,6 +212,7 @@ def _reset_and_load_round(window, vision, controls, args, log):
         "已核对重置弹窗：3000点券；“点券”未勾选、 “绑定点券”已勾选，复选框保持原样。"
     )
     confirm_x, confirm_y = vision.scaled_point(vision.config.reset_confirm_point)
+    _check_stop(stop_event)
     window.click(confirm_x, confirm_y)
     log("已按默认绑定点券选项确认重置。")
 
@@ -259,6 +220,7 @@ def _reset_and_load_round(window, vision, controls, args, log):
     stable = 0
     latest = None
     while time.monotonic() < deadline:
+        _check_stop(stop_event)
         frame = window.capture()
         try:
             read = vision.read_board(frame)
@@ -292,11 +254,53 @@ def _reset_and_load_round(window, vision, controls, args, log):
     raise VisionError("已确认重置，但未稳定识别到新一轮的全冰封棋盘和可用次数。")
 
 
+def _button_click(window, vision, point, stop_event):
+    if vision.config.reference_width == 907:
+        point = point[0] - 50, point[1] - 88
+    _check_stop(stop_event)
+    window.click(*vision.scaled_point(point))
+
+
+def _enable_ten(window, vision, controls, args, frame, log, stop_event):
+    if not (controls.read_multiplier(frame) == 1 and controls.matches(frame, "ten_blue")):
+        raise VisionError("未确认当前为一倍且十倍按钮可用，已停止，请检查游戏倍率。")
+    _button_click(window, vision, (718, 441), stop_event)
+    deadline = time.monotonic() + args.startup_timeout
+    stable = 0
+    while time.monotonic() < deadline:
+        _check_stop(stop_event)
+        dialog = window.capture()
+        if dialog.shape != frame.shape:
+            raise VisionError("窗口尺寸发生变化，未确认十倍解救。")
+        stable = stable + 1 if controls.ten_dialog(dialog) else 0
+        if stable >= 2:
+            break
+        time.sleep(args.poll_interval)
+    else:
+        raise VisionError("未核实 27000 绑定点券十倍解救弹窗，未点击确定。")
+    log("已核实十倍解救费用 27000 绑定点券，正在确认。")
+    _button_click(window, vision, (340, 431), stop_event)
+    deadline = time.monotonic() + args.startup_timeout
+    stable = 0
+    while time.monotonic() < deadline:
+        _check_stop(stop_event)
+        after = window.capture()
+        if controls.matches(after, "insufficient", 0.78):
+            raise VisionError("绑定点券不足，开启十倍需要 27000 绑定点券，已停止。")
+        stable = stable + 1 if controls.read_multiplier(after) == 10 else 0
+        if stable >= 2:
+            log("已确认十倍解救开启，每步消耗 10 次。")
+            return
+        time.sleep(min(0.12, args.poll_interval))
+    raise VisionError("未确认十倍开启，可能绑定点券不足。请核对弹窗及倍率，已停止，不会重复扣费确认。")
+
+
 def run(
     args: argparse.Namespace,
     log=_print_log,
     stop_event: threading.Event | None = None,
     on_state=None,
+    on_progress=None,
 ) -> int:
     from .desktop import DesktopWindow, find_game_window
 
@@ -309,176 +313,134 @@ def run(
     vision = GameVision()
     target_labels = getattr(args, "target_labels", None)
     describe_target = lambda target: _describe_target(target, target_labels)
-    state_override = getattr(args, "state_override", None)
-    frame, state, hint_read, board_read = _read_initial_frame(window, vision, args, state_override)
-    if on_state is not None:
-        on_state(state)
+    controls = ScreenControls() if args.play else None
+    rounds = max(1, int(args.rounds)) if args.play else 1
+    ten = args.play and getattr(args, "tenfold", False)
+    factor = 10 if ten else 1
+    log(f"已连接 {info.title}   ·   PID {info.pid}   ·   {info.width} × {info.height}")
 
-    if not args.play:
-        started = time.perf_counter()
-        planner = _new_planner(state.board, args, stop_event, log)
-        if has_won(state):
-            log("当前棋盘已经满足胜利连线，无需预览下一步。")
-            return 0
-        plan = planner.choose_move(state, hint_read.clue)
-        elapsed = time.perf_counter() - started
-        selected_type = _validate_planned_move(state, hint_read.clue, plan.move, describe_target)
-        x, y = vision.click_point(plan.move)
-        log(
-            f"窗口={info.title!r} PID={info.pid} HWND=0x{info.hwnd:X} {info.width}x{info.height}。"
-            f"提示={describe_target(hint_read.clue)}（图像分 {hint_read.confidence:.3f}，分差 {hint_read.margin:.3f}），"
-            f"目标={describe_target(selected_type)}。"
-            f"建议点击第 {plan.move.row + 1} 行、第 {plan.move.col + 1} 列（窗口坐标 {x},{y}），"
-            f"{_plan_summary(state, hint_read.clue, plan)}求解耗时 {elapsed:.2f} 秒。"
-        )
-        if plan.dominated:
-            log(_route_comparison(state, plan, describe_target))
-        if hint_read.clue == TargetType.YELLOW_JELLY_KING and plan.simulations:
-            comparison = _king_comparison(state, plan)
-            if comparison:
-                log(comparison)
-        log("当前为预览模式，没有发送点击。")
-        return 0
+    def update(**values):
+        if on_progress:
+            on_progress(values)
 
-    controls = ScreenControls()
-    remaining = controls.read_remaining_count(frame)
-    if remaining == 0:
-        log("剩余解救次数识别为0；按设置立即停止，没有点击棋盘。")
-        return 0
-    log(f"已确认剩余解救次数大于0；自动目标为通关 {args.rounds} 局。")
-
-    rounds = max(1, int(args.rounds))
-    start_round = 1
-    if has_won(state):
-        frame, board_read = _wait_for_full_rescue(window, vision, 8.0, args.poll_interval)
-        state = GameState(board_read.board, board_read.rescued_mask, state.moves)
-        if on_state is not None:
-            on_state(state)
-        log("启动时棋盘已处于通关后的全解救状态；将其计为第1局。")
-        if rounds == 1:
-            return 0
-        frame, state, hint_read = _reset_and_load_round(window, vision, controls, args, log)
-        start_round = 2
-        if on_state is not None:
-            on_state(state)
-
-    for round_number in range(start_round, rounds + 1):
-        if stop_event is not None and stop_event.is_set():
-            log("收到停止请求；不会执行下一次点击。")
-            return 0
-        planner = _new_planner(state.board, args, stop_event, log)
-        moved = False
-        while not has_won(state):
-            if stop_event is not None and stop_event.is_set():
-                log("收到停止请求；不会执行下一次点击。")
-                return 0
-
-            # Always take the clue from a fresh, settled frame for this move.
-            # Do not reuse the prompt captured during the previous click check.
-            frame, hint_read = _read_action_hint(
-                window, vision, args.startup_timeout, args.poll_interval
+    for number in range(1, rounds + 1):
+        planner = None
+        moves = 0
+        confirmed = 0
+        retries = 0
+        update(round=f"{(number-1)*factor} / {rounds*factor}" if args.play else "预览", step=0,
+               hint="—", target="—", position="—", cleared=0)
+        if args.play:
+            frame, initial, _ = _read_live(window, vision, args, stop_event)
+            if ten and initial.rescued_mask:
+                raise VisionError("本局已经开始。请关闭十倍解救或先通关本局，再开启十倍。")
+            if number == 1 and controls.matches(frame, "claim"):
+                _button_click(window, vision, (869, 384), stop_event)
+                log("已尝试领取每日活跃奖励 5 次。")
+                frame, initial, _ = _read_live(window, vision, args, stop_event, settle=1.0)
+            if ten:
+                if initial.rescued_mask:
+                    raise VisionError("棋盘已变化，请关闭十倍解救或先通关本局。")
+                update(status="开启十倍")
+                _enable_ten(window, vision, controls, args, frame, log, stop_event)
+        while True:
+            update(status="同步棋盘")
+            frame, current, hint = _read_live(
+                window, vision, args, stop_event, settle=0.5 if moves else 0.0
             )
-            remaining = controls.read_remaining_count(frame)
-            if remaining == 0:
-                log("剩余解救次数识别为0；按设置停止。")
+            if confirmed & ~current.rescued_mask:
+                raise VisionError("已确认去冰的格子重新出现冰纹，请检查是否已换局。")
+            state = GameState(current.board, current.rescued_mask, moves)
+            if on_state:
+                on_state(state)
+            clue = hint.clue
+            update(hint=describe_target(clue), cleared=state.rescued_count, position="—", target="—")
+            if controls and controls.read_remaining_count(frame) == 0:
+                log("剩余解救次数为 0，自动游玩已停止。")
                 return 0
-            clue = hint_read.clue
-            log(
-                f"动作前实时提示={describe_target(clue)}，图像分 {hint_read.confidence:.3f}，"
-                f"分差 {hint_read.margin:.3f}。"
-            )
+            if has_won(state):
+                if not args.play:
+                    log("当前棋盘已形成七连线。")
+                    return 0
+                break
+            update(status="计算落点")
             started = time.perf_counter()
+            if planner is None or planner.board != state.board:
+                planner = _new_planner(state.board, args, stop_event, log)
             plan = planner.choose_move(state, clue)
             elapsed = time.perf_counter() - started
-            if stop_event is not None and stop_event.is_set():
-                return 0
-            log(f"求解耗时 {elapsed:.2f} 秒。{_plan_summary(state, clue, plan)}")
-            # Exact planning may take a while. Recheck the prompt after solving
-            # so even a late refresh cannot make us click for the old clue.
-            confirm_frame, confirm_hint = _read_action_hint(
-                window,
-                vision,
-                args.startup_timeout,
-                args.poll_interval,
-                settle_for=0.0,
-            )
-            if confirm_hint.clue != clue:
-                log(
-                    f"求解期间提示从 {describe_target(clue)} 刷新为 "
-                    f"{describe_target(confirm_hint.clue)}；丢弃旧建议并重新计算。"
-                )
-                frame, hint_read = confirm_frame, confirm_hint
+            _check_stop(stop_event)
+            update(status="复核画面")
+            check, latest, latest_hint = _read_live(window, vision, args, stop_event)
+            if _snapshot_key(latest, latest_hint) != _snapshot_key(state, hint):
+                retries += 1
+                if retries >= 4:
+                    raise VisionError("棋盘或提示反复变化，已丢弃过期建议。")
+                log("棋盘或目标已变化，正在重新计算。")
                 continue
-            frame = confirm_frame
-            if controls.read_remaining_count(frame) == 0:
-                log("剩余解救次数识别为0；按设置停止，没有点击。")
+            retries = 0
+            if controls and controls.read_remaining_count(check) == 0:
+                log("剩余解救次数为 0，自动游玩已停止。")
                 return 0
-            selected_type = _validate_planned_move(state, clue, plan.move, describe_target)
-            next_state = apply_move(state, clue, plan.move)
-            expected_cells = tuple(
-                index
-                for index in range(CELL_COUNT)
-                if next_state.rescued_mask & (1 << index)
-                and not state.rescued_mask & (1 << index)
-            )
-            x, y = vision.click_point(plan.move)
-            if stop_event is not None and stop_event.is_set():
+            if ten and controls.read_multiplier(check) != 10:
+                raise VisionError("无法确认当前十倍倍率，已停止解救。")
+            move = plan.move
+            selected = _validate_planned_move(latest, clue, move, describe_target)
+            x, y = vision.click_point(move)
+            position = f"({move.row + 1}, {move.col + 1})"
+            update(position=position, target=describe_target(selected))
+            log(f"建议 {position}   {describe_target(clue)} → {describe_target(selected)}"
+                f"   ·   求解 {elapsed:.2f} 秒\n{_plan_summary(state, clue, plan)}")
+            log(f"识别 {describe_target(clue)}   ·   图像分 {latest_hint.confidence:.3f}"
+                f"   ·   分差 {latest_hint.margin:.3f}   ·   窗口坐标 ({x}, {y})")
+            if not args.play:
+                if plan.dominated:
+                    log(_route_comparison(state, plan, describe_target))
+                if clue == TargetType.YELLOW_JELLY_KING and plan.simulations:
+                    comparison = _king_comparison(state, plan)
+                    if comparison:
+                        log(comparison)
+                log("预览完成，未发送点击。")
                 return 0
-            window.click(x, y)
 
-            after = frame
-            changed: tuple[int, ...] = ()
+            expected = move_effect(state.board, move.index, clue) & ~state.rescued_mask
+            _check_stop(stop_event)
+            window.click(x, y)
+            update(status="确认去冰")
             deadline = time.monotonic() + args.verify_timeout
             while time.monotonic() < deadline:
                 time.sleep(args.poll_interval)
+                _check_stop(stop_event)
                 after = window.capture()
-                changed = vision.changed_cells(frame, after, state, clue, plan.move)
-                if set(expected_cells).issubset(changed):
+                changed = vision.changed_cells(check, after, state, clue, move)
+                if sum(1 << i for i in changed) == expected:
                     break
-            missing_cells = tuple(index for index in expected_cells if index not in changed)
-            if missing_cells:
-                if plan.move.index not in changed:
-                    reason = "未确认所选格去冰"
-                elif len(expected_cells) > 1:
-                    reason = "国王自救十字效果未全部确认"
-                else:
-                    reason = "未确认预期解救效果"
-                raise VisionError(
-                    f"点击第 {plan.move.row + 1} 行、第 {plan.move.col + 1} 列后{reason} "
-                    f"（确认 {len(expected_cells) - len(missing_cells)}/{len(expected_cells)} 格）；"
-                    "为避免状态失步或重复点击，已停止。"
-                )
-
-            state = next_state
-            moved = True
-            if on_state is not None:
+            else:
+                raise VisionError(f"{position} 未确认全部预期格子去冰，已停止，避免重复点击。")
+            state = apply_move(state, clue, move)
+            moves += 1
+            confirmed = state.rescued_mask
+            if on_state:
                 on_state(state)
-            log(
-                f"第 {round_number}/{rounds} 局：成功解救 ({plan.move.row + 1},{plan.move.col + 1})，"
-                f"目标={describe_target(selected_type)}，本次同时去冰 {len(changed)} 格，"
-                f"提示={describe_target(clue)}。"
-            )
-            frame = after
+            update(step=moves, cleared=state.rescued_count)
+            log(f"解救成功   第 {number} 局 · 第 {moves} 步   {position} {describe_target(selected)}"
+                f"   ·   新救 {len(changed)} 格   ·   累计 {state.rescued_count}/49 格")
             if has_won(state):
-                log(f"第 {round_number} 局已形成7连线；等待游戏将49格全部显示为已解救。")
-                frame, board_read = _wait_for_full_rescue(window, vision, 8.0, args.poll_interval)
-                state = GameState(board_read.board, board_read.rescued_mask, state.moves)
-                if on_state is not None:
-                    on_state(state)
-                log(f"第 {round_number}/{rounds} 局通关确认：49格全部去冰。")
-                if round_number >= rounds:
-                    log("已达到设定通关局数，停止自动操作。")
-                    return 0
-                frame, state, hint_read = _reset_and_load_round(window, vision, controls, args, log)
-                if on_state is not None:
-                    on_state(state)
-                moved = True
                 break
 
-        if has_won(state) and round_number >= rounds:
+        update(status="确认通关")
+        _, read = _wait_for_full_rescue(window, vision, 8.0, args.poll_interval, stop_event)
+        if on_state:
+            on_state(GameState(read.board, read.rescued_mask, moves))
+        update(cleared=CELL_COUNT, position="—", target="—", hint="—",
+               round=f"{number*factor} / {rounds*factor}")
+        if ten:
+            log(f"通关确认   折算进度 +10   ·   {number*10}/{rounds*10} 局")
+        log(f"通关确认   第 {number}/{rounds} 局   ·   49 格全部去冰   ·   本次操作 {moves} 步")
+        if number == rounds:
             return 0
-        if not moved:
-            raise VisionError("本局没有执行动作，也未检测到胜利状态。")
+        update(status="重置区域")
+        _reset_and_load_round(window, vision, controls, args, log, stop_event)
     return 0
 
 

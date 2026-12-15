@@ -14,6 +14,14 @@ RESET_TEXT_ROI = (394, 286, 612, 322)
 POINT_CHECK_ROI = (421, 323, 444, 348)
 BOUND_POINT_CHECK_ROI = (521, 323, 545, 348)
 CONFIRM_BUTTON_ROI = (383, 351, 468, 392)
+BUTTONS = {
+    "claim": (821, 370, 917, 400),
+    "ten_blue": (647, 420, 792, 462),
+    "ten_cost": (404, 265, 453, 282),
+    "ten_terms": (326, 262, 530, 316),
+    "ten_ok": (284, 408, 395, 453),
+    "insufficient": (413, 302, 587, 331),
+}
 
 
 @dataclass(frozen=True)
@@ -36,7 +44,7 @@ class ScreenControls:
         self._cv2 = cv2
         self._np = np
         self._templates = {}
-        for name in ("point_unchecked", "bound_checked", "confirm_button", "reset_text", "count_zero_glyph"):
+        for name in (*BUTTONS, "point_unchecked", "bound_checked", "confirm_button", "reset_text", "count_zero_glyph"):
             path = ASSET_DIR / f"{name}.png"
             encoded = np.fromfile(str(path), dtype=np.uint8)
             image_mode = cv2.IMREAD_GRAYSCALE if name == "count_zero_glyph" else cv2.IMREAD_COLOR
@@ -62,6 +70,46 @@ class ScreenControls:
         if crop.size == 0:
             raise VisionError(f"识别区域为空：{roi}")
         return crop
+
+    def matches(self, frame, name, threshold=0.88):
+        roi = BUTTONS[name]
+        if name in ("claim", "ten_blue"):
+            b, g, r = self._cv2.mean(self._crop(frame, roi))[:3]
+            if b < 175 or b - r < 35:
+                return False
+        return self._template_score(frame, roi, name) >= threshold
+
+    def ten_dialog(self, frame):
+        return (self.matches(frame, "ten_cost", 0.995)
+                and self.matches(frame, "ten_terms", 0.94)
+                and self.matches(frame, "ten_ok"))
+
+    def read_multiplier(self, frame) -> int | None:
+        """Read the yellow x, narrow 1 and optional enclosed 0, independently of button state."""
+        cv, np = self._cv2, self._np
+        crop = self._crop(frame, (875, 430, 930, 456))
+        b, g, r = cv.split(cv.resize(crop, (55, 26)))
+        mask = ((r > 165) & (g > 130) & (b < 130)).astype(np.uint8)
+        edges = np.diff(np.r_[0, mask.any(axis=0), 0].astype(int))
+        glyphs = []
+        for left, right in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
+            tile = mask[:, left:right]
+            rows = np.flatnonzero(tile.any(axis=1))
+            glyph = tile[rows[0]:rows[-1]+1]
+            if glyph.sum() >= 4:
+                glyphs.append(glyph)
+        if len(glyphs) not in (2, 3) or any(not 6 <= x.shape[0] <= 16 for x in glyphs):
+            return None
+        if not 5 <= glyphs[0].shape[1] <= 12 or not 1 <= glyphs[1].shape[1] <= 5:
+            return None
+        if len(glyphs) == 2:
+            return 1
+        zero = glyphs[2]
+        if not 5 <= zero.shape[1] <= 12:
+            return None
+        # Fill single-pixel gaps from antialiasing, then check for a counter.
+        closed = cv.morphologyEx(np.pad(zero, 2), cv.MORPH_CLOSE, np.ones((2, 2), np.uint8))
+        return 10 if cv.connectedComponents(1 - closed, connectivity=4)[0] == 3 else None
 
     def read_remaining_count(self, frame) -> int:
         crop = self._crop(frame, COUNT_ROI)
