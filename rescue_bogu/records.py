@@ -41,8 +41,8 @@ def reserve(folder, digest):
     # Exclusive creation also protects parallel runs started in the same second.
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     for n in range(10000):
-        suffix = f"{n:04}" if n else ""
-        path = folder / f"{stamp}{suffix}_{digest[:16]}.html"
+        suffix = f"_{n+1:02d}" if n else ""
+        path = folder / f"{stamp}_{digest[:8]}{suffix}.html"
         try:
             path.touch(exist_ok=False)
             return path

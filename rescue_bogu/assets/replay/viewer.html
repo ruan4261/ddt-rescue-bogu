@@ -69,7 +69,7 @@ const steps=D.steps, done=steps.filter(s=>s.after), total=steps.length+(D.final?
 const time=t=>t.slice(11,19), added=done.reduce((a,s)=>a+s.changed.length,0);
 let index=steps.length?1:0, after=true, tab=0, timer=null, selected=null;
 $('meta').textContent=D.started.slice(0,19).replace('T',' ')+'   ·   v'+D.version+'   ·   '+(D.midgame?'中途接管':'开局接管');
-$('hash').textContent='布局  '+D.layout_hash.slice(0,16);$('hash').title=D.layout_hash;
+$('hash').textContent='布局  '+D.layout_hash.slice(0,8);$('hash').title=D.layout_hash;
 $('metrics').innerHTML=[['对局结果',esc(D.result)],['本局倍率',D.multiplier?'×'+D.multiplier:'—'],['成功解救',done.length+' 步'],['累计新救',added+' 格'],['平均求解',done.length?fmt(done.reduce((a,s)=>a+s.ms,0)/done.length,0)+' ms':'—']].map(([k,v])=>'<div><small>'+k+'</small><strong>'+v+'</strong></div>').join('');
 if(D.detail){$('note').hidden=false;$('note').textContent=D.detail}
 $('seek').max=total;

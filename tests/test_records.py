@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -34,7 +35,9 @@ class ReplayTests(unittest.TestCase):
         self.folders.start()
         self.addCleanup(self.folders.stop)
 
-    def test_hash_ignores_progress_and_repeated_start_does_not_overwrite(self):
+    @patch("rescue_bogu.records.datetime")
+    def test_hash_ignores_progress_and_repeated_start_does_not_overwrite(self, clock):
+        clock.now.return_value = datetime(2026, 12, 16, 6, 13, 35, 123456)
         files = []
         for mask in [0, 5, 5]:
             with Recorder(Mock()) as recorder:
@@ -43,10 +46,11 @@ class ReplayTests(unittest.TestCase):
                 files.append(recorder.path)
                 recorder.finish("次数不足")
         self.assertEqual(len(set(files)), 3)
-        for path in files:
+        for path, suffix in zip(files, ("", "_02", "_03")):
             data = embedded(path)
             self.assertEqual(data["layout_hash"], layout_hash(self.board))
-            self.assertTrue(path.stem.endswith("_" + data["layout_hash"][:16]))
+            self.assertEqual(path.name, f"20261216_061335_{data['layout_hash'][:8]}{suffix}.html")
+            self.assertEqual(len(data["layout_hash"]), 64)
             self.assertEqual(data["labels"][1], "</script><script>")
             self.assertEqual(data["result"], "次数不足")
         self.assertEqual(embedded(files[-1])["initial"]["rescued"], [0, 2])
