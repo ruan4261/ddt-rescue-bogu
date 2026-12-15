@@ -1,0 +1,115 @@
+import json
+import sys
+import tempfile
+import unittest
+from argparse import Namespace
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from rescue_bogu.line_planner import HybridPlanner
+from rescue_bogu.model import Board, GameState, legal_moves
+from rescue_bogu.planner import SearchCancelled
+from rescue_bogu.play import run
+from rescue_bogu.records import Recorder, analyze, directories, layout_hash
+from rescue_bogu.vision import GameVision
+
+
+def embedded(path):
+    text = path.read_text(encoding="utf8")
+    return json.loads(text.split('id="record">')[1].split("</script>")[0])
+
+
+class ReplayTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.vision = GameVision()
+        self.frame = self.vision._read_image(Path(__file__).parent / "fixtures" / "remaining_count_15.png")
+        self.hint = self.vision.read_hint(self.frame)
+        self.board = self.vision.read_board(self.frame).board
+        self.state = GameState(self.board)
+        self.folders = patch("rescue_bogu.records.directories", return_value=(self.root, self.root))
+        self.folders.start()
+        self.addCleanup(self.folders.stop)
+
+    def test_hash_ignores_progress_and_repeated_start_does_not_overwrite(self):
+        files = []
+        for mask in [0, 5, 5]:
+            with Recorder(Mock()) as recorder:
+                recorder.start(GameState(self.board, mask), self.vision, self.frame, self.hint,
+                               {1: "</script><script>"}, 1, 1, 1, False)
+                files.append(recorder.path)
+                recorder.finish("次数不足")
+        self.assertEqual(len(set(files)), 3)
+        for path in files:
+            data = embedded(path)
+            self.assertEqual(data["layout_hash"], layout_hash(self.board))
+            self.assertTrue(path.stem.endswith("_" + data["layout_hash"][:16]))
+            self.assertEqual(data["labels"][1], "</script><script>")
+            self.assertEqual(data["result"], "次数不足")
+        self.assertEqual(embedded(files[-1])["initial"]["rescued"], [0, 2])
+        self.assertTrue(embedded(files[-1])["midgame"])
+        self.assertNotEqual(layout_hash(self.board), layout_hash(Board(self.board.cells[::-1])))
+
+    def test_fallback_and_user_stop(self):
+        primary = self.root / "not-a-folder"
+        primary.touch()
+        fallback = self.root / "backup"
+        notify = Mock()
+        with patch("rescue_bogu.records.directories", return_value=(primary, fallback)):
+            with self.assertRaises(SearchCancelled), Recorder(Mock(), notify) as rec:
+                rec.start(self.state, self.vision, self.frame, self.hint, {}, 1, 1, 1, False)
+                raise SearchCancelled("stop")
+        self.assertEqual(rec.path.parent, fallback)
+        notify.assert_called_once_with({"record_dir": fallback})
+        self.assertEqual(embedded(rec.path)["result"], "手动停止")
+
+    def test_frozen_directory(self):
+        with patch.object(sys, "frozen", True, create=True), patch.object(sys, "executable", str(self.root / "app.exe")):
+            self.assertEqual(directories()[0], self.root / "records")
+
+    def test_candidate_details_come_from_original_simulations(self):
+        planner = HybridPlanner(self.board)
+        plan = planner.choose_move(self.state, self.hint.clue)
+        data = analyze(self.state, self.hint.clue, plan, planner)
+        self.assertEqual(len(data["candidates"]), len(legal_moves(self.state, self.hint.clue)))
+        selected = next(c for c in data["candidates"] if c["cell"] == data["chosen"])
+        self.assertEqual(selected["count"], plan.simulations)
+        self.assertEqual(sum(selected["distribution"].values()), plan.simulations)
+        self.assertAlmostEqual(sum(selected["samples"]) / plan.simulations, plan.expected_moves)
+
+    def test_live_loop_preview_victory_and_multiple_rounds(self):
+        info = Namespace(title="test", pid=123, width=907, height=509)
+        window = Mock()
+        window.capture.return_value = self.frame
+        desktop = Mock()
+        desktop.find_game_window.return_value = info
+        desktop.DesktopWindow.return_value = window
+        args = Namespace(play=False, rounds=2, startup_timeout=4, poll_interval=.001, verify_timeout=1)
+        # One rabbit remains on row one. All input, captures and resets are simulated.
+        state = GameState(Board((self.hint.clue,) * 49), 63)
+        def read(window, vision, *args, **kwargs):
+            vision.read_board(self.frame)
+            return self.frame, state, self.hint
+        full = GameState(state.board, (1 << 49)-1)
+        with patch.dict(sys.modules, {"rescue_bogu.desktop": desktop}), \
+             patch("rescue_bogu.play._read_live", side_effect=read), \
+             patch("rescue_bogu.play._verify_click", return_value=(6,)), \
+             patch("rescue_bogu.play._wait_for_full_rescue", return_value=(self.frame, full)), \
+             patch("rescue_bogu.play.ScreenControls") as controls:
+            controls.return_value.matches.return_value = False
+            controls.return_value.read_multiplier.return_value = 1
+            self.assertEqual(run(args, log=Mock()), 0)
+            self.assertEqual(list(self.root.iterdir()), [])
+            window.click.assert_not_called()
+            args.play = True
+            self.assertEqual(run(args, log=Mock()), 0)
+        files = list(self.root.glob("*.html"))
+        self.assertEqual(len(files), 2)
+        for path in files:
+            data = embedded(path)
+            self.assertEqual(data["result"], "胜利")
+            self.assertEqual(data["steps"][0]["after"], list(range(7)))
+            self.assertEqual(data["summary"]["wins"], [0])
+            self.assertEqual(len(data["final"]["rescued"]), 49)

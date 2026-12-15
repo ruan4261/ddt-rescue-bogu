@@ -14,6 +14,7 @@ from .model import (
     apply_move, has_won, legal_moves, move_effect,
 )
 from .planner import PlanningResult, SearchCancelled
+from .records import Recorder, cells, lines, now, snapshot
 from .screen_controls import ScreenControls
 from .vision import GameVision, VisionError
 
@@ -304,13 +305,16 @@ def _enable_ten(window, vision, controls, args, frame, log, stop_event):
     raise VisionError("未能读到当前解救倍数 ×10，请核对游戏画面。已停止，不会重复确认。")
 
 
-def _prepare_round(window, vision, controls, args, log, stop_event, update, number, ten):
-    frame, initial, _ = _read_live(window, vision, args, stop_event)
+def _prepare_round(window, vision, controls, args, log, stop_event, update, number, ten, record=None):
+    frame, initial, initial_hint = _read_live(window, vision, args, stop_event)
     if initial.rescued_mask == FULL_MASK:
         update(status="重置区域")
         if number == 1:
             log("接手时已全部通关，旧局不计入目标，先重置区域。")
-        frame, initial, _ = _reset_and_load_round(window, vision, controls, args, log, stop_event)
+        frame, initial, initial_hint = _reset_and_load_round(window, vision, controls, args, log, stop_event)
+    if record:
+        record.start(initial, vision, frame, initial_hint, getattr(args, "target_labels", None),
+                     number, args.rounds, controls.read_multiplier(frame), ten)
     if ten and initial.rescued_mask and controls.read_multiplier(frame) != 10:
         raise VisionError("本局已进行且未确认十倍，请关闭十倍解救或先通关本局。")
     if number == 1 and controls.matches(frame, "claim"):
@@ -354,6 +358,11 @@ def run(
     on_state=None,
     on_progress=None,
 ) -> int:
+    with Recorder(log, on_progress) as record:
+        return _run(args, record.event, stop_event, on_state, on_progress, record)
+
+
+def _run(args, log, stop_event, on_state, on_progress, record):
     from .desktop import DesktopWindow, find_game_window
 
     info = find_game_window(
@@ -385,7 +394,8 @@ def run(
                hint="—", target="—", position="—", cleared=0)
         factor = 1
         if args.play:
-            factor = _prepare_round(window, vision, controls, args, log, stop_event, update, number, ten)
+            factor = _prepare_round(window, vision, controls, args, log, stop_event, update, number, ten, record)
+            record.data["multiplier"] = factor
             if factor == 10 and not ten:
                 goal += 9
                 update(round=f"{completed} / {goal}")
@@ -406,6 +416,7 @@ def run(
             update(hint=describe_target(clue), cleared=state.rescued_count, position="—", target="—")
             if controls and controls.read_remaining_count(frame) == 0:
                 log("剩余解救次数为 0，自动游玩已停止。")
+                record.finish("次数不足")
                 return 0
             update(status="计算落点")
             started = time.perf_counter()
@@ -413,10 +424,12 @@ def run(
                 planner = _new_planner(state.board, args, stop_event, log)
             plan = planner.choose_move(state, clue)
             elapsed = time.perf_counter() - started
+            record.decision(state, hint, plan, planner, elapsed, frame, vision)
             _check_stop(stop_event)
             update(status="复核画面")
             check, latest, latest_hint = _read_live(window, vision, args, stop_event, confirmed=confirmed)
             if latest_hint is None or _snapshot_key(latest, latest_hint) != _snapshot_key(state, hint):
+                record.mark("画面变化，未点击", persist=True, recheck=snapshot(vision, check, latest, latest_hint))
                 retries += 1
                 if retries >= 4:
                     raise VisionError("棋盘或提示反复变化，已丢弃过期建议。")
@@ -425,6 +438,8 @@ def run(
             retries = 0
             if controls and controls.read_remaining_count(check) == 0:
                 log("剩余解救次数为 0，自动游玩已停止。")
+                record.mark("次数不足，未点击")
+                record.finish("次数不足")
                 return 0
             if factor == 10 and controls.read_multiplier(check) != 10:
                 raise VisionError("无法确认当前十倍倍率，已停止解救。")
@@ -448,12 +463,17 @@ def run(
                 return 0
 
             _check_stop(stop_event)
+            record.mark("尝试点击，未确认", click_at=now(), xy=[x,y],
+                        recheck_score=latest_hint.confidence, recheck_margin=latest_hint.margin)
             window.click(x, y)
+            record.mark("已发送，未确认")
             update(status="确认去冰")
             changed = _verify_click(window, vision, check, state, clue, move, args, stop_event)
             state = apply_move(state, clue, move)
             moves += 1
             confirmed = state.rescued_mask
+            record.mark("已解救", persist=True, verified_at=now(), changed=changed,
+                        after=cells(confirmed), wins=lines(confirmed))
             if on_state:
                 on_state(state)
             update(step=moves, cleared=state.rescued_count)
@@ -463,7 +483,7 @@ def run(
                 break
 
         update(status="确认通关")
-        _, read = _wait_for_full_rescue(window, vision, 8.0, args.poll_interval, stop_event)
+        end_frame, read = _wait_for_full_rescue(window, vision, 8.0, args.poll_interval, stop_event)
         if on_state:
             on_state(GameState(read.board, read.rescued_mask, moves))
         completed += factor
@@ -472,6 +492,7 @@ def run(
         if factor == 10:
             log(f"通关确认   折算进度 +10   ·   {completed}/{goal} 局")
         log(f"通关确认   第 {number}/{rounds} 局   ·   49 格全部去冰   ·   本次操作 {moves} 步")
+        record.finish("胜利", final=snapshot(vision, end_frame, GameState(read.board, read.rescued_mask), None))
     return 0
 
 

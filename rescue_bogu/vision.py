@@ -82,6 +82,7 @@ class GameVision:
         self._hint_profiles = None
         self._hint_templates = None
         self._focus_overlay_template = None
+        self.last_board_read = None
         self._load_dependencies_and_templates()
 
     @property
@@ -178,7 +179,8 @@ class GameVision:
             rows.append(line)
         if rescued_mask == (1 << BOARD_SIZE**2) - 1 and min(confidences) < 0.35:
             raise VisionError("未能确认全部 49 个目标，等待通关画面稳定。")
-        return BoardRead(Board.from_rows(rows), rescued_mask, tuple(confidences), tuple(ice_densities))
+        self.last_board_read = BoardRead(Board.from_rows(rows), rescued_mask, tuple(confidences), tuple(ice_densities))
+        return self.last_board_read
 
     def read_hint(self, frame) -> HintRead:
         self._activate_layout(frame)

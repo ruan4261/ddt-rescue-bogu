@@ -13,12 +13,15 @@ def launch():
         if sys.argv[1:] == ["--self-test"]:
             import tkinter as tk
             from rescue_bogu.gui import ControlPanel
+            from rescue_bogu.records import directories, template
             from rescue_bogu.screen_controls import ScreenControls
             from rescue_bogu.target_images import load_target_images
             from rescue_bogu.vision import GameVision
             GameVision()
             ScreenControls()
             load_target_images()
+            if "@@JSON@@" not in template() or directories()[0].parent != Path(sys.executable).parent:
+                raise RuntimeError("复盘页或保存路径异常")
             root = tk.Tk()
             root.withdraw()
             panel = ControlPanel(root)

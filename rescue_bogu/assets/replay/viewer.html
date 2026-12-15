@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>解救啵咕 · 对局复盘</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef3f9;color:#182f4d;font:14px/1.6 "Microsoft YaHei UI",sans-serif;font-variant-numeric:tabular-nums}
+header{background:linear-gradient(115deg,#122747,#153963);color:white}
+main,.top{max-width:1240px;margin:auto;padding:20px 26px}.top,.bar,nav,.controls,.legend{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+h1,h2,p{margin:0}h1{font-size:21px;letter-spacing:1px}h2{font-size:16px}small,.muted{color:#59708e;font-size:12px}
+.top small{color:#bbd6f6}.push{margin-left:auto}button{border:0;font:inherit;color:#254466;cursor:pointer;background:#ecf2fa;border-radius:8px;padding:7px 14px;font-weight:600}
+button:hover,tr[data-i]:hover{background:#dceaff}button:disabled{opacity:.45;cursor:default}button.on,.primary{background:#2260de;color:white}.top button{background:#ffffff18;border:1px solid #ffffff44;color:white}
+.tag{background:#dff6f1;color:#086c59;padding:3px 10px;border-radius:6px;font-weight:600}.warn{background:#fff2dd;color:#945100}
+.metrics{display:grid;grid-template-columns:repeat(5,1fr);margin-bottom:18px;padding:15px 0}
+.metrics div{padding:0 22px;border-left:1px solid #e2eaf4}.metrics div:first-child{border:0}strong{display:block;font-size:21px;color:#173f76}
+article,.metrics{border:1px solid #dce6f2;background:white;border-radius:16px;box-shadow:0 4px 18px #1b4a8010}
+.grid{display:grid;grid-template-columns: minmax(350px, 43%) minmax(0,1fr);align-items:start;gap:18px}article{padding:18px}.left{position:sticky;top:12px}
+#board{background:#172f51;border-radius:14px;padding:5px 13px 13px 5px;display:grid;grid-template-columns:18px repeat(7,1fr);grid-template-rows:18px repeat(7,1fr);gap:4px;margin:14px 0 10px}
+.axis{color:#abcaed;align-self:center;text-align:center;font:12px monospace}
+.tile{position:relative;aspect-ratio:1;background:#436aab;border-radius:12%;overflow:hidden;min-width:0}
+.tile img{display:block;width:100%}.freed img{opacity:.65}.freed:after{content:"✓";position:absolute;bottom:0;right:0;background:#067763;color:white;font:bold 12px/16px sans-serif;text-align:center;width:17px;border-radius:6px 0 0 0}
+.tile:before{content:"";position:absolute;inset:0;border-radius:inherit;z-index:1}
+.new:before{border:3px solid #56f3c3}.chosen:before{border:3px solid #ffd058}.tile.chosen img,.tile.new img{opacity:1}
+.tile.focus:before{border:3px solid white;background:#fff3}.legend{font-size:12px;color:#4c6380;justify-content:center;gap:17px}
+.dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px}
+input{width:100%;accent-color:#2260de;cursor:pointer;margin:18px 0 12px}.controls{justify-content:center}.controls button{font-size:13px}.bar b{color:#1556ba}
+nav{border-bottom:1px solid #dce6f3;margin:0 0 15px;gap:4px}nav button{color:#536782;background:white;border-radius:0;padding:7px 10px 10px;border-bottom:3px solid transparent}nav button.active{border-color:#1c61eb;color:#1357d1}
+#insight{background:#edf4ff;border-radius:12px;padding:13px 15px;margin-bottom:14px}#insight p{font-size:13px;margin-top:6px;color:#345682}.icon{width:34px;vertical-align:middle;border-radius:8px;margin-right:7px}
+table{width:100%;border-collapse:collapse;text-align:right;font-size:13px;white-space:nowrap}
+td,th{padding:9px 7px;border-bottom:1px solid #e7edf5}th{background:#f5f8fc;color:#58708d;font-size:12px;position:sticky;top:0}td:first-child,th:first-child{text-align:left}
+tr[data-i]{cursor:pointer}.selected{background:#e5f6f2;color:#056151;font-weight:600}.highlight{background:#e6efff}
+.scroll{overflow:auto;max-height:400px;margin:10px 0}section{margin-top:14px;padding:14px;background:#f5f8fc;border-radius:10px;overflow-wrap:anywhere}
+details{margin-top:12px}summary{cursor:pointer;color:#194e9b;font-weight:600}
+#panel p{margin:8px 0}.hist{display:grid;grid-template-columns:4em 1fr 6em;align-items:center;font-size:12px;gap:10px}.hist i{background:#3b78e6;height:9px;border-radius:4px}.hist span:last-child{text-align:right}
+.shot{max-width:100%;border-radius:10px;display:block;margin:12px auto}.log{padding:8px 0;border-bottom:1px solid #e0e9f2;white-space:pre-wrap;overflow-wrap:anywhere}
+#note{margin-bottom:14px;padding:10px;background:#fff4e2;color:#8e500e;border-radius:9px}
+@media(max-width:930px){.grid{grid-template-columns:100%}.left{position:static}#board{max-width:460px;margin:14px auto}.metrics{grid-template-columns:repeat(3,1fr);gap:9px}.metrics div{padding:0 10px}main,.top{padding:14px}.top .push{margin-left:0}article{padding:12px}strong{font-size:17px}}
+@media(max-height:730px){.left{position:static}}
+</style></head>
+<body>
+<header><div class="top"><svg width="42" height="44" viewBox="0 0 40 44"><path fill="#87e7fc" d="M20 0 40 12 20 24 0 12Z"/><path fill="#25b8df" d="M0 12 20 24V44L0 32Z"/><path fill="#428cff" d="M40 12 20 24V44L40 32Z"/></svg>
+<div><h1>解救啵咕 · 对局复盘</h1><small id="meta"></small></div>
+<div class="push"><small id="hash"></small></div><button id="export">导出 JSON ↓</button></div></header>
+<main>
+<div id="note" hidden></div><div id="metrics" class="metrics"></div>
+<div class="grid"><article class="left">
+<div class="bar"><h2 id="step"></h2><small id="progress"></small><button class="push" id="phase"></button></div>
+<div id="board"></div>
+<div class="legend"><span><i class="dot" style="background:#ecaf20"></i>决策落点</span><span><i class="dot" style="background:#39dcae"></i>连带去冰</span><span>✓ 已解救</span></div>
+<input type="range" min="0" value="0" id="seek" aria-label="选择回放步骤">
+<div class="controls"><button id="first">接管</button><button id="prev">← 上一步</button><button class="primary" id="play">播放</button><button id="next">下一步 →</button><button id="last">末尾</button></div>
+</article>
+<article>
+<nav id="tabs"><button>决策分析</button><button>16 条连线</button><button>画面识别</button><button>时间线</button><button>运行日志</button></nav>
+<div id="insight"></div><div id="panel"></div>
+</article></div></main>
+<script type="application/json" id="record">@@JSON@@</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), D=JSON.parse($('record').textContent), sprites=@@SPRITES@@;
+const esc=v=>String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const names=D.labels.map(esc), fmt=(n,d=3)=>n==null?'—':Number(n).toFixed(d), pos=i=>'('+(1+Math.floor(i/7))+','+(1+i%7)+')';
+const ln=i=>i<7?'第 '+(i+1)+' 行':i<14?'第 '+(i-6)+' 列':i===14?'主对角线':'副对角线';
+const icon=i=>'<img class="icon" alt="" src="data:image/png;base64,'+sprites[1][i]+'">';
+const shot=src=>'<img class="shot" alt="识别区域" src="data:image/jpeg;base64,'+src+'">';
+const table=(head,rows)=>'<div class="scroll"><table><thead><tr>'+head.split('|').map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table></div>';
+const row=(arr,cls='',i=null)=>'<tr class="'+cls+'"'+(i==null?'':' data-i="'+i+'"')+'>'+arr.map(x=>'<td>'+x+'</td>').join('')+'</tr>';
+const steps=D.steps, done=steps.filter(s=>s.after), total=steps.length+(D.final?1:0);
+const time=t=>t.slice(11,19), added=done.reduce((a,s)=>a+s.changed.length,0);
+let index=steps.length?1:0, after=true, tab=0, timer=null, selected=null;
+$('meta').textContent=D.started.slice(0,19).replace('T',' ')+'   ·   v'+D.version+'   ·   '+(D.midgame?'中途接管':'开局接管');
+$('hash').textContent='布局  '+D.layout_hash.slice(0,16);$('hash').title=D.layout_hash;
+$('metrics').innerHTML=[['对局结果',esc(D.result)],['本局倍率',D.multiplier?'×'+D.multiplier:'—'],['成功解救',done.length+' 步'],['累计新救',added+' 格'],['平均求解',done.length?fmt(done.reduce((a,s)=>a+s.ms,0)/done.length,0)+' ms':'—']].map(([k,v])=>'<div><small>'+k+'</small><strong>'+v+'</strong></div>').join('');
+if(D.detail){$('note').hidden=false;$('note').textContent=D.detail}
+$('seek').max=total;
+function focusCells(list){
+ document.querySelectorAll('.tile').forEach((e,i)=>e.classList.toggle('focus',list.includes(i)))
+}
+function showBoard(b,s,cleared){
+ let html='<div></div>';
+ for(let n=1;n<=7;n++)html+='<div class="axis">'+n+'</div>';
+ b.board.forEach((t,i)=>{
+  if(i%7===0)html+='<div class="axis">'+(1+Math.floor(i/7))+'</div>';
+  const ok=cleared.includes(i);
+  html+='<div title="'+pos(i)+' '+names[t]+(ok?' 已救':' 待救')+'" class="tile '+(ok?'freed ':'')+(s?.chosen===i?'chosen':after&&s?.changed?.includes(i)?'new':'')+'"><img alt="'+names[t]+'" src="data:image/png;base64,'+sprites[+ok][t]+'"></div>'
+ });$('board').innerHTML=html;
+}
+function detail(s,r){
+ const b=s.before, paired=r.paired;
+ const effect=r.effect.map(i=>pos(i)+names[b.board[i]]).join('、');
+ const hist=Object.entries(r.distribution), max=Math.max(...Object.values(r.distribution));
+ let html='<section><h2>'+pos(r.cell)+' '+names[r.target]+' · '+r.status+'</h2><p>预计去冰　'+effect+'</p><p>推进连线　'+r.advanced.map(ln).join('、')+'　｜　有效路线　'+(r.live.map(ln).join('、')||'无')+'</p>';
+ if(r.wins.length)html+='<p>可完成　'+r.wins.map(ln).join('、')+'</p>';
+ if(r.status==='有效路线被覆盖'){
+ const better=s.candidates.filter(c=>c.target===r.target&&c.live.length>r.live.length&&r.live.every(l=>c.live.includes(l)));
+ html+='<p>以下同类落点能推进以上所有有效路线，并保留额外路线　'+better.map(c=>pos(c.cell)).join('、')+'</p>'
+ }
+ if(paired)html+='<p>首轮平均 '+fmt(r.first_mean)+'　最终平均 '+fmt(r.estimate)+'　标准差 '+fmt(r.stddev)+'</p><p>对比终选最低均值格 '+pos(s.leader)+'，共同样本 '+paired.n+' 次，平均差 '+fmt(paired.gap,4)+'，配对标准误 '+fmt(paired.error,4)+'</p>';
+ if(hist.length){
+  html+='<b>通关步数分布 · 含本步</b>'+hist.map(([n,v])=>'<div class="hist"><span>'+n+' 步</span><i style="width:'+v/max*100+'%"></i><span>'+v+' · '+fmt(100*v/r.count,1)+'%</span></div>').join('');
+  html+='<details><summary>原始样本 · '+r.count+' 次</summary><div class="scroll">'+r.samples.join(' · ')+'</div></details>';
+ }
+ return html+'</section>'
+}
+function decisions(s){
+ if(!s)return '<p>选择时间线中的一步，查看当时的全部候选落点。</p>'+timeline();
+ const rows=s.candidates;
+ return '<div class="bar"><h2>合法落点 · '+rows.length+'</h2><small class="push">点击行查看详情，悬停定位</small></div>'+
+ table('落点|目标|新救|连线估值|均值¹|样本|筛选结果',rows.map((r,i)=>row([pos(r.cell),names[r.target],r.effect.length,fmt(r.route),s.config&&!r.count&&!r.wins.length?'—':fmt(r.estimate),r.count,r.status],s.chosen===r.cell?'selected':'',i)))+
+ '<small>¹ 含本步，越小越好。不同样本量的均值仅供参考，未模拟的必胜格记为 1。两步连线估值单独列出。</small><div id="detail"></div>'+
+ '<details><summary>求解参数与筛选规则</summary><p>'+s.planner+' · '+(s.time_limited?'达到时限':'正常结束')+'</p>'+
+ (s.config?'<p>随机种子 '+s.config.seed+'　首轮 '+s.config.rollouts+'　追加预算 '+s.config.refinement_budget+'　搜索上限 '+s.budget_s+' 秒　最大深度 '+s.config.max_depth+'</p><p>可操作提示等概率。各落点共用同一批随机序列，首轮按 2.5 个配对标准误筛选。国王提示额外保留全部国王格与最佳普通格。最终在 1 个标准误内优先多救，再按连线估值排序。</p>':'')+
+ '<p>原始样本序列保存在导出的 JSON 中。</p></details>';
+}
+function timeline(){
+ return table('阶段|时间|提示|落点|新救|状态',[
+ row(['接管',time(D.started),'—','—',D.initial.rescued.length,'初始已救'],index===0?'highlight':'',0),
+ ...steps.map((s,i)=>row(['第 '+s.number+' 步',time(s.at),names[s.before.hint.clue],pos(s.chosen),s.changed?.length??'—',s.status],i+1===index?'highlight':'',i+1)),
+ ...(D.final?[row(['结束',time(D.ended),'—','—','—','全部去冰'],index===total?'highlight':'',total)]:[])])
+}
+
+function routes(b,s){
+ const out=D.lines.map((line,i)=>{
+ const before=line.filter(j=>!b.rescued.includes(j)), remain=before.filter(j=>!s?.changed?.includes(j));
+ const blocked=before.some(j=>s?.blocked.includes(j))&&before.length>1;
+ return row([ln(i),before.length,remain.length,remain.map(j=>names[b.board[j]]).join(' · ')||'完成',blocked?'等待同类即胜':remain.length===1?'差一格':'—'],!remain.length?'selected':'',i)
+ });
+ return '<small>按本次实际去冰统计。悬停可在棋盘上查看路线。已有其他线只差一个同类目标时，优先走能直接通关的线。</small>'+table('路线|之前缺|之后缺|之后还需|决策前',out)
+}
+function vision(b,s){
+ const h=b.hint;
+ return '<h2>'+(s?'求解前':index?'通关':'接管')+'画面 · '+b.size.join(' × ')+'</h2>'+shot(b.board_jpg)+
+ (h?'<div class="bar">'+shot(b.hint_jpg)+'<div>提示 '+names[h.clue]+' · 匹配 '+fmt(h.confidence)+' · 分差 '+fmt(h.margin)+
+ (s?.xy?'<br>复核 '+fmt(s.recheck_score)+' · 分差 '+fmt(s.recheck_margin)+'<br>窗口坐标 '+s.xy.join(', '):'')+'</div></div>'+
+ table('提示类别|匹配分',h.scores.map(([t,v])=>row([names[t],fmt(v,4)],t===h.clue?'selected':''))):'')+
+ (s?.recheck?'<p>建议被丢弃时的复核画面</p>'+shot(s.recheck.board_jpg)+shot(s.recheck.hint_jpg):'')+
+ table('格子|类别|状态|匹配分|冰纹密度',b.board.map((t,i)=>row([pos(i),names[t],b.rescued.includes(i)?'已救':'待救',fmt(b.confidence[i]),fmt(b.ice[i])],'',i)))
+}
+function draw(){
+ const s=steps[index-1], b=index===0?D.initial:s?s.before:D.final;
+ const shown=after&&s?.after?s.after:b.rescued;
+ $('step').textContent=s?'第 '+s.number+' 步':index?'通关画面':'接管画面';
+ $('phase').disabled=!s?.after;$('phase').textContent=s?.after?(after?'看操作前':'看操作后'):'当前状态';
+ $('progress').textContent='已救 '+shown.length+' / 49';$('seek').value=index;
+ $('first').disabled=$('prev').disabled=index===0;
+ $('last').disabled=$('next').disabled=index===total;$('play').disabled=!total;
+ showBoard(b,s,shown);
+ [...$('tabs').children].forEach((btn,i)=>btn.classList.toggle('active',i===tab));
+ $('insight').innerHTML=s?'<div class="bar"><h2>'+icon(s.before.hint.clue)+names[s.before.hint.clue]+' → '+pos(s.chosen)+' '+names[b.board[s.chosen]]+'</h2><span class="push tag '+(s.after?'':'warn')+'">'+s.status+'</span></div>'+
+ '<p>'+time(s.at)+'　·　求解 '+fmt(s.ms,1)+' ms　·　'+(s.changed?'新救 '+s.changed.length+' 格':'尚未确认去冰')+(s.time_limited?'　·　达到时限':'')+'</p><p>'+s.reason+'</p>'+
+ (D.final&&s.after&&!s.time_limited&&s.estimate?'<p>预计还需 '+fmt(s.estimate,2)+' 步　·　实际还用 '+(done.length-done.indexOf(s))+' 步（均含本步，单局结果仅供参考）</p>':'')+
+ (s.wins?.length?'<p>完成 '+s.wins.map(ln).join('、')+'</p>':''):
+ '<h2>'+(index?'通关后全盘自动去冰':D.midgame?'从已有进度接管':'从全冰封棋盘接管')+'</h2><p>第 '+D.round+' / '+D.rounds+' 局　·　接管时已救 '+D.initial.rescued.length+' 格　·　完成 '+done.length+' 步</p>';
+ const panel=$('panel');
+ const isTime=tab===3||(!s&&tab===0);
+ panel.innerHTML=[()=>decisions(s),()=>routes(b,s),()=>vision(b,s),timeline,()=>D.events.map(([t,v])=>'<div class="log"><small>'+time(t)+'</small>　'+esc(v)+'</div>').join('')||'暂无日志'][tab]();
+ function pick(i){
+  selected=i; $('detail').innerHTML=detail(s,s.candidates[i]);
+  panel.querySelectorAll('tr[data-i]').forEach(el=>el.classList.toggle('highlight',Number(el.dataset.i)===i&&s.candidates[i].cell!==s.chosen))
+ }
+ if(s&&tab===0)pick(selected??s.candidates.findIndex(r=>r.cell===s.chosen));
+ panel.querySelectorAll('tr[data-i]').forEach(el=>{
+ const i=Number(el.dataset.i);
+ if(isTime){el.onclick=()=>jump(i);return}
+ el.onmouseenter=()=>focusCells(tab===0?s.candidates[i].effect:tab===1?D.lines[i]:[i]);
+ el.onmouseleave=()=>focusCells([]);
+ if(tab===0)el.onclick=()=>pick(i);
+ });
+}
+function stop(){clearInterval(timer);timer=null;$('play').textContent='播放'}
+function jump(i,manual=true){if(manual)stop();index=Math.max(0,Math.min(total,i));selected=null;draw()}
+$('play').onclick=()=>{if(timer){stop();return}if(index===total)jump(0);$('play').textContent='暂停';timer=setInterval(()=>{jump(index+1,false);if(index===total)stop()},1800)};
+$('phase').onclick=()=>{after=!after;draw()};
+$('seek').oninput=e=>jump(Number(e.target.value));
+$('first').onclick=()=>jump(0);$('prev').onclick=()=>jump(index-1);$('next').onclick=()=>jump(index+1);$('last').onclick=()=>jump(total);
+[...$('tabs').children].forEach((btn,i)=>btn.onclick=()=>{tab=i;draw()});
+document.onkeydown=e=>{if(e.target.tagName==='INPUT')return;if(e.key==='ArrowLeft')jump(index-1);if(e.key==='ArrowRight')jump(index+1)};
+$('export').onclick=()=>{
+ const url=URL.createObjectURL(new Blob([JSON.stringify(D)],{type:'application/json'}));
+ const a=document.createElement('a');a.href=url;a.download=decodeURIComponent(location.pathname.split('/').pop()).replace(/\.html$/i,'')+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)
+};
+draw();
+</script></body></html>

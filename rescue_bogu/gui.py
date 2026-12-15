@@ -14,6 +14,7 @@ from . import __version__
 from .desktop import list_visible_windows
 from .play import run
 from .planner import SearchCancelled
+from .records import directories
 from .target_images import load_target_images, target_labels
 
 BG = "#EDF2F8"
@@ -247,7 +248,30 @@ class ControlPanel:
             self.view.tag_configure(kind, foreground=color, font=font(13, True))
         self.footer = tk.StringVar()
         tk.Label(self.root, textvariable=self.footer, bg=BG, fg=MUTED, font=font(12),
-                 anchor="w").pack(fill="x", padx=23, pady=8)
+                 anchor="w").pack(fill="x", padx=23, pady=(6, 0))
+        self.record_link = tk.Label(self.root, bg=BG, fg=BLUE, font=font(12), anchor="w",
+                                    justify="left", cursor="hand2", takefocus=True)
+        self.record_link.pack(fill="x", padx=23, pady=(0, 7))
+        self.record_link.bind("<Configure>", lambda e: self.record_link.configure(wraplength=max(1, e.width-8)))
+        for event in ("<Button-1>", "<Return>"):
+            self.record_link.bind(event, self.open_records)
+        self.set_records(directories()[0])
+
+    def set_records(self, folder):
+        self.record_dir = folder
+        self.record_link.configure(text=f"复盘保存位置    {folder}    ↗")
+
+    def open_records(self, event):
+        try:
+            try:
+                self.record_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                backup = directories()[1]
+                backup.mkdir(parents=True, exist_ok=True)
+                self.set_records(backup)
+            os.startfile(self.record_dir)
+        except OSError as exc:
+            self.log(f"无法打开复盘目录，{exc}", "提醒")
 
     def insert(self, entry):
         stamp, kind, message = entry
@@ -381,7 +405,9 @@ class ControlPanel:
                     self.log(value)
                 elif event == "progress":
                     for key, data in value.items():
-                        if key == "status":
+                        if key == "record_dir":
+                            self.set_records(data)
+                        elif key == "status":
                             if not self.stop.is_set():
                                 self.status.set(data)
                         else:
@@ -405,7 +431,10 @@ class ControlPanel:
         self.root.after(60, self.poll)
 
     def close(self):
-        self.stop.set()
+        if self.running:
+            self.request_stop()
+            self.root.after(100, self.close)
+            return
         self.root.destroy()
 
 

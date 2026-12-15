@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import math
 import random
 from threading import Event
@@ -56,6 +56,10 @@ class PlanningResult:
     candidate_samples: tuple[tuple[Move, int], ...] = ()
     time_limited: bool = False
     dominated: tuple[Move, ...] = ()
+    route_scores: tuple[tuple[Move, float], ...] = ()
+    finalists: tuple[Move, ...] = ()
+    close: tuple[Move, ...] = ()
+    costs: tuple[tuple[Move, tuple[int, ...]], ...] = field(default=(), repr=False, compare=False)
 
 
 def _competitive(samples: dict[Move, list[int]], errors: float) -> list[Move]:
@@ -150,7 +154,8 @@ class Planner:
             # inventing a simulation mean from an uneven or empty sample.
             if route_plan is None or route_plan.move not in candidates:
                 raise SearchCancelled("求解超时，未完成首批模拟。")
-            return replace(route_plan, time_limited=True, dominated=tuple(sorted(dominated)))
+            return replace(route_plan, time_limited=True, dominated=tuple(sorted(dominated)),
+                           route_scores=route_plan.candidate_estimates)
         finalists = samples
         if finished and self.config.refinement_budget and len(candidates) > 1:
             keep = set(_competitive(samples, errors=2.5))
@@ -170,6 +175,7 @@ class Planner:
         means = {m: sum(costs) / len(costs) for m, costs in samples.items()}
         ranked = sorted(means.items(), key=lambda pair: pair[1])
         best = min(finalists, key=means.get)
+        close = [best]
         if route_plan is not None:
             # Within the sampling noise prefer more actual clears, then route order.
             close = _competitive(finalists, errors=1.0)
@@ -179,6 +185,9 @@ class Planner:
             tuple((m, len(samples[m])) for m in candidates),
             time_limited=not finished,
             dominated=tuple(sorted(dominated)),
+            route_scores=route_plan.candidate_estimates if route_plan else (),
+            finalists=tuple(finalists), close=tuple(close),
+            costs=tuple((m, tuple(costs)) for m, costs in samples.items()),
         )
 
     def _simulate(

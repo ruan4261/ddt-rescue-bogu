@@ -1,0 +1,244 @@
+"""One self-contained, atomically updated replay per controlled round."""
+from __future__ import annotations
+
+import base64
+from collections import Counter
+from dataclasses import asdict
+from datetime import datetime
+from functools import lru_cache
+import hashlib
+import json
+import os
+from pathlib import Path
+import statistics
+import sys
+import tempfile
+
+from . import __version__
+from .line_planner import FAST_SEARCH_SECONDS
+from .model import TargetType, WINNING_LINES, WINNING_LINE_MASKS, legal_moves, move_effect, has_won
+from .planner import SearchCancelled
+from .vision import ASSET_DIR
+
+
+def now():
+    return datetime.now().astimezone().isoformat(timespec="milliseconds")
+
+
+def layout_hash(board):
+    return hashlib.sha256(bytes(board.cells)).hexdigest()
+
+
+def directories():
+    root = (Path(sys.executable).parent if getattr(sys, "frozen", False)
+            else Path(__file__).resolve().parents[1])
+    return root / "records", Path.home() / "Documents" / "解救啵咕" / "records"
+
+
+def reserve(folder, digest):
+    folder.mkdir(parents=True, exist_ok=True)
+    # Exclusive creation also protects parallel runs started in the same second.
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    for n in range(10000):
+        suffix = f"{n:04}" if n else ""
+        path = folder / f"{stamp}{suffix}_{digest[:16]}.html"
+        try:
+            path.touch(exist_ok=False)
+            return path
+        except FileExistsError:
+            continue
+    raise OSError("无法分配复盘文件名")
+
+
+def encode(content):
+    return base64.b64encode(content).decode("ascii")
+
+
+@lru_cache(maxsize=1)
+def template():
+    text = (ASSET_DIR / "replay" / "viewer.html").read_text(encoding="utf-8")
+    sprites = [[encode(path.read_bytes()) for path in group] for group in (
+        [ASSET_DIR / f"{t.asset_key}.png" for t in TargetType],
+        [ASSET_DIR / "replay" / f"{int(t)}.png" for t in TargetType],
+    )]
+    return text.replace("@@SPRITES@@", json.dumps(sprites))
+
+
+def cells(mask):
+    return [i for i in range(49) if mask & (1 << i)]
+
+
+def lines(mask):
+    return [i for i, line in enumerate(WINNING_LINE_MASKS) if mask & line == line]
+
+
+def snapshot(vision, frame, state, hint):
+    """Keep puzzle crops only, excluding the title bar and account information."""
+    import cv2
+    cfg = vision.config
+    h, w = frame.shape[:2]
+
+    def crop(box):
+        x, y, right, bottom = box
+        sx, sy = w / cfg.reference_width, h / cfg.reference_height
+        region = frame[round(y*sy):round(bottom*sy), round(x*sx):round(right*sx)]
+        return encode(cv2.imencode(".jpg", region, [cv2.IMWRITE_JPEG_QUALITY, 90])[1])
+
+    x, y = cfg.first_cell_center_x, cfg.first_cell_center_y
+    read = vision.last_board_read
+    return dict(board=state.board.cells, rescued=cells(state.rescued_mask),
+                board_jpg=crop((x-30, y-30, x+6*cfg.cell_pitch_x+30, y+6*cfg.cell_pitch_y+30)),
+                hint_jpg=crop(cfg.hint_box), hint=asdict(hint) if hint else None,
+                confidence=read.target_confidences, ice=read.ice_edge_densities, size=[w, h])
+
+
+def analyze(state, clue, plan, planner):
+    """Explain the actual search. Never run a second simulation for the log."""
+    config = getattr(getattr(planner, "rollout_planner", None), "config", None)
+    means, routes, costs = map(dict, (plan.candidate_estimates, plan.route_scores, plan.costs))
+    leader = min(plan.finalists, key=means.get) if plan.finalists else None
+    policy = getattr(getattr(planner, "line_planner", None), "policy", None)
+    frozen = ((1 << 49) - 1) ^ state.rescued_mask
+    blocked = policy.finishing_cells(frozen) if policy else 0
+    rows = []
+    for m in legal_moves(state, clue):
+        effect = move_effect(state.board, m.index, clue) & frozen
+        after = state.rescued_mask | effect
+        advanced = [i for i, line in enumerate(WINNING_LINE_MASKS) if line & effect]
+        live = [i for i in advanced if not WINNING_LINE_MASKS[i] & blocked]
+        samples = costs.get(m, ())
+        n = len(samples)
+        paired = None
+        if n and leader:
+            diff = [a-b for a, b in zip(samples, costs[leader])]
+            paired = dict(n=len(diff), gap=statistics.fmean(diff),
+                          error=statistics.stdev(diff)/len(diff)**.5 if len(diff)>1 else None)
+        if m == plan.move:
+            status = "选中"
+        elif m in plan.dominated:
+            status = "有效路线被覆盖"
+        elif has_won(after):
+            status = "同样可通关"
+        elif m in plan.close:
+            status = "误差内备选"
+        elif m in plan.finalists:
+            status = "进入终选"
+        elif samples:
+            status = "首轮筛除"
+        elif m in means:
+            status = "连线估值"
+        else:
+            status = "未单独估值"
+        rows.append(dict(cell=m.index, target=state.board.cells[m.index], status=status,
+                         effect=cells(effect), advanced=advanced, live=live, wins=lines(after),
+                         gaps=[(mask & ~after).bit_count() for mask in WINNING_LINE_MASKS],
+                         estimate=means.get(m), route=routes.get(m), count=n, paired=paired,
+                         first_mean=statistics.fmean(samples[:config.rollouts]) if n and config else None,
+                         distribution=dict(Counter(samples)), samples=samples,
+                         stddev=statistics.stdev(samples) if n>1 else None,
+                         finalist=m in plan.finalists, close=m in plan.close))
+    rows.sort(key=lambda row: row["estimate"] if row["estimate"] is not None else float("inf"))
+    chosen = next(r for r in rows if r["cell"] == plan.move.index)
+    if chosen["wins"]:
+        reason = "本步即可完成七连线，直接选择首个必胜落点。"
+    elif not config:
+        reason = "按精确求解结果选择剩余期望次数最少的落点。"
+    elif not costs:
+        reason = "时间预算内未完成首批模拟，采用两步连线估值。"
+    elif len(plan.close) > 1:
+        reason = f"{len(plan.close)} 个落点与终选最低均值相差不超过一个配对标准误。优先多去冰，再按两步连线估值排序。"
+    else:
+        reason = "终选中仅该落点满足最低均值的一个配对标准误范围。"
+    return dict(chosen=plan.move.index, reason=reason, estimate=plan.expected_moves,
+                leader=leader.index if leader else None, candidates=rows,
+                blocked=cells(blocked), time_limited=plan.time_limited,
+                config=asdict(config) if config else None, planner=type(planner).__name__,
+                budget_s=FAST_SEARCH_SECONDS if config else None)
+
+
+class Recorder:
+    def __init__(self, log, on_progress=None):
+        self.log = log
+        self.on_progress = on_progress
+        self.data = self.path = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, error, traceback):
+        if self.data is not None:
+            result = "手动停止" if isinstance(error, SearchCancelled) else "异常停止" if error else "已停止"
+            self.finish(result, str(error or ""))
+
+    def event(self, message):
+        if self.data is not None:
+            self.data["events"].append([now(), message])
+        self.log(message)
+
+    def start(self, state, vision, frame, hint, labels, number, rounds, multiplier, ten):
+        digest = layout_hash(state.board)
+        self.path = None
+        self.data = dict(schema=1, version=__version__, started=now(), result="记录中",
+                         cell_index="0..48 row-major", line_index="0..6 rows, 7..13 columns, 14 main, 15 anti",
+                         layout_hash=digest, board=state.board.cells, lines=WINNING_LINES,
+                         labels=[(labels or {}).get(int(t), t.label) for t in TargetType],
+                         types=[t.name for t in TargetType], round=number, rounds=rounds,
+                         ten_requested=ten, multiplier=multiplier, midgame=bool(state.rescued_mask),
+                         initial=snapshot(vision, frame, state, hint), steps=[], events=[])
+        self.save()
+
+    def decision(self, state, hint, plan, planner, elapsed, frame, vision):
+        if self.data is None:
+            return
+        step = analyze(state, hint.clue, plan, planner)
+        step.update(at=now(), status="待复核", number=state.moves+1, ms=round(elapsed*1000, 2),
+                    before=snapshot(vision, frame, state, hint))
+        self.data["steps"].append(step)
+        self.save()
+
+    def mark(self, status, persist=False, **fields):
+        if self.data is not None:
+            self.data["steps"][-1].update(status=status, **fields)
+            if persist:
+                self.save()
+
+    def finish(self, result, detail="", **fields):
+        if self.data is not None:
+            done = [s for s in self.data["steps"] if "after" in s]
+            self.data["summary"] = dict(successes=len(done), newly_rescued=sum(len(s["changed"]) for s in done),
+                                        wins=done[-1]["wins"] if done else [],
+                                        solve_ms=sum(s["ms"] for s in self.data["steps"]),
+                                        simulations=sum(c["count"] for s in self.data["steps"] for c in s["candidates"]))
+            self.data.update(result=result, detail=detail, ended=now(), **fields)
+            self.save()
+            self.data = None
+
+    def save(self):
+        self.data["updated"] = now()
+        raw = json.dumps(self.data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        html = template().replace("@@JSON@@", raw.replace("<", r"\u003c"))
+        primary, fallback = directories()
+        for folder in dict.fromkeys([self.path.parent if self.path else primary, fallback]):
+            new = self.path is None or self.path.parent != folder
+            tmp = destination = None
+            try:
+                destination = reserve(folder, self.data["layout_hash"]) if new else self.path
+                with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=folder, delete=False) as out:
+                    tmp = Path(out.name)
+                    out.write(html)
+                os.replace(tmp, destination)
+                self.path = destination
+                if new:
+                    self.log(f"复盘文件已保存到 {destination}")
+                    if self.on_progress:
+                        self.on_progress({"record_dir": folder})
+                return
+            except OSError as exc:
+                reason = str(exc)
+                for path in (tmp, destination if new else None):
+                    if path:
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+        self.log(f"复盘保存失败，游戏将继续。{reason}")
