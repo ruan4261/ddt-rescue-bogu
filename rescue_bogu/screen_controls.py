@@ -165,16 +165,26 @@ class ScreenControls:
         if len(glyphs) != 1:
             return 1  # Nonzero sentinel: multiple separate digit glyphs are not a lone zero.
         x, y, width, height, _area = glyphs[0]
-        glyph = mask[y:y + height, x:x + width] * 255
+        glyph = mask[y:y + height, x:x + width]
         template = self._templates["count_zero_glyph"]
-        if glyph.shape[:2] != template.shape[:2]:
-            glyph = self._cv2.resize(glyph, (template.shape[1], template.shape[0]), interpolation=self._cv2.INTER_NEAREST)
-        similarity = float(self._cv2.matchTemplate(glyph, template, self._cv2.TM_CCOEFF_NORMED)[0, 0])
-        if similarity >= 0.82:
+        cv = self._cv2
+        sample = cv.resize(glyph * 255, (template.shape[1], template.shape[0]), interpolation=cv.INTER_NEAREST)
+        similarity = float(cv.matchTemplate(sample, template, cv.TM_CCOEFF_NORMED)[0, 0])
+        if similarity < 0.60:
+            return 1
+
+        # Inspect holes before resizing. Four-connected background keeps diagonal
+        # strokes closed. Padding makes the exterior the first white component.
+        background = 1 - self._np.pad(glyph, 1)
+        holes = cv.connectedComponentsWithStats(background, connectivity=4)[2][2:]
+        if similarity >= 0.82 and len(holes) == 1 and holes[0, cv.CC_STAT_HEIGHT] >= height - 3:
             return 0
-        if similarity >= 0.60:
-            raise VisionError("剩余次数疑似为零，等待复核。")
-        return 1
+        # At 6x10, 6 and 9 resemble 0 but enclose only half the digit.
+        if similarity < 0.82 and len(holes) in (1, 2) and all(
+            2 <= h <= height // 2 and area >= 6 for _, _, _, h, area in holes
+        ):
+            return 1
+        raise VisionError("剩余次数疑似为零，等待复核。")
 
     def read_reset_dialog(self, frame) -> ResetDialogRead:
         text_score = self._template_score(frame, RESET_TEXT_ROI, "reset_text")

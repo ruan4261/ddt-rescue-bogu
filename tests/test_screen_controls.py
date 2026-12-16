@@ -27,6 +27,48 @@ class ScreenControlTests(unittest.TestCase):
         panel = full[88:597, 50:957].copy()
         self.assertEqual(self.controls.read_remaining_count(panel), 0)
 
+    def test_single_digits_with_small_loops_are_nonzero(self):
+        # Foreground masks from the 9 and 18 screenshots. Rotate 9 for a synthetic 6.
+        nine = (
+            ".###..",
+            "#...#.",
+            "#....#",
+            "#....#",
+            "#...##",
+            ".###.#",
+            ".....#",
+            ".....#",
+            ".#..#.",
+            "..##..",
+        )
+        eight = (
+            ".####.",
+            "#....#",
+            "#....#",
+            "#....#",
+            ".####.",
+            ".#..#.",
+            "#....#",
+            "#....#",
+            "#....#",
+            ".####.",
+        )
+        six = [row[::-1] for row in reversed(nine)]
+        for digit, rows in [(9, nine), (6, six), (8, eight)]:
+            with self.subTest(digit=digit):
+                frame = panel_frame()
+                mask = np.array([list(row) for row in rows]) == "#"
+                frame[332:342, 786:792][mask] = (0, 220, 255)
+                self.assertGreater(self.controls.read_remaining_count(frame), 0)
+
+    def test_broken_zero_needs_recheck(self):
+        for missing in (1, 5):
+            with self.subTest(missing=missing):
+                frame = read_image(FIXTURES / "reset_dialog.png")
+                frame[334:334+missing, 786] = 0
+                with self.assertRaises(VisionError):
+                    self.controls.read_remaining_count(frame)
+
     def test_three_digit_counter_and_obscured_last_column(self):
         # Foreground of 125 at its observed panel position, independent of COUNT_ROI.
         rows = (
