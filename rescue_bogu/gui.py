@@ -29,6 +29,7 @@ BLUE = "#185EE3"
 NAVY = "#102644"
 LINE = "#E0E8F2"
 FONT = "Microsoft YaHei UI"
+BUG_GUIDE_URL = f"{REPO_URL}/blob/main/BUG_REPORT.md"
 STRATEGY_HELP = (
     "默认开启激进算法。强烈建议在十倍解救时使用该算法"
     "（每次开启十倍解救会获赠100次免费步数，并可继承到后续任意对局）。"
@@ -401,6 +402,8 @@ class ControlPanel:
         link = dict(bg=BG, fg=BLUE, activebackground=BG, activeforeground=NAVY,
                     bd=0, highlightthickness=0, padx=0, pady=0, relief="flat",
                     cursor="hand2", font=(FONT, -12, "underline"))
+        self.bug_link = tk.Button(bar, text="提交 Bug", command=lambda: webbrowser.open(BUG_GUIDE_URL), **link)
+        self.bug_link.pack(side="right", padx=(12, 0))
         self.repo_link = tk.Button(bar, text="GitHub 仓库", command=lambda: webbrowser.open(REPO_URL), **link)
         self.repo_link.pack(side="right")
         self.update_label = tk.Button(bar, text="正在检查更新…", state="disabled",

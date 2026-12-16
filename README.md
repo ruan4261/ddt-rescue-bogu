@@ -5,7 +5,7 @@
 
 适用于 Windows x64 的「解救啵咕」桌面助手。通过截图识别 7×7 棋盘和当前目标，模拟不同落点的通关步数。你可以只看下一步建议，也可以让助手自动游玩并保存每局复盘。
 
-**[下载最新版](https://github.com/ruan4261/ddt-rescue-bogu/releases/latest)** · [历史版本](https://github.com/ruan4261/ddt-rescue-bogu/releases) · [技术文档](README_AI.md) · [反馈问题](https://github.com/ruan4261/ddt-rescue-bogu/issues)
+**[下载最新版](https://github.com/ruan4261/ddt-rescue-bogu/releases/latest)** · [历史版本](https://github.com/ruan4261/ddt-rescue-bogu/releases) · [技术文档](README_AI.md) · [提交 Bug](BUG_REPORT.md)
 
 ## 快速上手
 
@@ -45,7 +45,7 @@
 
 画面被遮挡、棋盘发生变化或鼠标操作冲突时，助手会重新读取画面。持续无法确认或解救次数归零时会停止。若出现二级密码弹窗，请先在游戏中手动解锁，再启动脚本。
 
-仍有问题时，请在 [Issues](https://github.com/ruan4261/ddt-rescue-bogu/issues) 附上软件版本、登录器或浏览器名称、异常日志和打码截图。请遮住账号、角色名等个人信息。
+仍有问题时，请点击软件底栏的「提交 Bug」或打开[提交指南](BUG_REPORT.md)，按指南中的链接填写 GitHub Issue。提交前请检查日志和截图，遮住账号、角色名等个人信息。
 
 ## 从源码运行
 

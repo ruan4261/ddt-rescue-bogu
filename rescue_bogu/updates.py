@@ -4,8 +4,6 @@ from dataclasses import dataclass
 from http.client import HTTPException
 import json
 import re
-import socket
-from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from . import __version__
@@ -51,17 +49,8 @@ def _latest_tag():
 def check_update(current=__version__) -> UpdateStatus:
     try:
         latest = _latest_tag()
-    except HTTPError as error:
-        if error.code in (403, 429):
-            return UpdateStatus("GitHub 限制访问，请稍后重试")
-        return UpdateStatus(f"检查更新失败 · HTTP {error.code}")
-    except (URLError, OSError, HTTPException) as error:
-        reason = getattr(error, "reason", error)
-        if isinstance(reason, (TimeoutError, socket.timeout)):
-            return UpdateStatus("检查更新超时，请稍后重试")
-        return UpdateStatus("无法连接 GitHub，请检查网络")
-    except ValueError:
-        return UpdateStatus("检查更新失败 · 返回数据异常")
+    except (OSError, HTTPException, ValueError):
+        return UpdateStatus("无法访问最新版本")
     if latest is None:
         return UpdateStatus("GitHub 暂无正式版本")
     version, tag = latest

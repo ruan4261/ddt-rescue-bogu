@@ -33,7 +33,7 @@ class UpdateTests(unittest.TestCase):
             ([{"name": "v1.0.8"}], "高于"),
             ([], "暂无"),
             ([{"name": "v2.0.0/../../"}], "暂无"),
-            ({"message": "invalid"}, "异常"),
+            ({"message": "invalid"}, "无法访问最新版本"),
         ]:
             with self.subTest(data=data):
                 fetch.return_value = response(data)
@@ -42,15 +42,16 @@ class UpdateTests(unittest.TestCase):
                 self.assertIsNone(status.release_url)
 
     def test_connection_errors_are_not_reported_as_up_to_date(self, fetch):
-        for error, message in [
-            (URLError("offline"), "网络"),
-            (URLError(TimeoutError()), "超时"),
-            (TimeoutError(), "超时"),
-            (HTTPError(TAGS_URL, 429, "limit", {}, None), "限制"),
-            (HTTPError(TAGS_URL, 502, "error", {}, None), "502"),
+        for error in [
+            URLError("offline"),
+            URLError(TimeoutError()),
+            TimeoutError(),
+            HTTPError(TAGS_URL, 403, "forbidden", {}, None),
+            HTTPError(TAGS_URL, 429, "limit", {}, None),
+            HTTPError(TAGS_URL, 502, "error", {}, None),
         ]:
             with self.subTest(error=error):
                 fetch.side_effect = error
                 status = check_update()
-                self.assertIn(message, status.message)
+                self.assertEqual(status.message, "无法访问最新版本")
                 self.assertIsNone(status.release_url)

@@ -58,7 +58,7 @@ class ControlTests(unittest.TestCase):
         self.root.update()
         self.assertEqual(p.version_label.cget("text"), "v" + __version__)
         self.assertIn("有更新可用", p.update_label.cget("text"))
-        for widget in (p.repo_link, p.version_label, p.update_label):
+        for widget in (p.bug_link, p.repo_link, p.version_label, p.update_label):
             self.assertTrue(widget.winfo_ismapped())
             self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth())
             self.assertGreater(widget.winfo_rooty(), p.view.winfo_rooty())
@@ -67,6 +67,23 @@ class ControlTests(unittest.TestCase):
             opened.assert_called_once_with(REPO_URL)
             p.update_label.invoke()
             opened.assert_called_with(url)
+
+    def test_bug_guide_link_with_offline_status_at_minimum_width(self):
+        from rescue_bogu.updates import REPO_URL, UpdateStatus
+
+        p = self.panel
+        self.root.geometry("660x640")
+        p.events.put(("update", UpdateStatus("无法访问最新版本")))
+        with patch.object(self.root, "after"):
+            p.poll()
+        self.root.update()
+        self.assertEqual(p.update_label.cget("text"), "无法访问最新版本")
+        for widget in (p.version_label, p.update_label, p.repo_link, p.bug_link):
+            self.assertTrue(widget.winfo_ismapped())
+            self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth())
+        with patch("rescue_bogu.gui.webbrowser.open") as opened:
+            p.bug_link.invoke()
+            opened.assert_called_once_with(f"{REPO_URL}/blob/main/BUG_REPORT.md")
 
     def test_selected_strategy_reaches_preview_and_play(self):
         p = self.panel

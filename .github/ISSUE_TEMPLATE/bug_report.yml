@@ -1,0 +1,73 @@
+name: 提交 Bug
+description: 报告解救啵咕助手的识别、操作、复盘或其他异常
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先阅读[提交 Bug 指南](https://github.com/ruan4261/ddt-rescue-bogu/blob/main/BUG_REPORT.md)，搜索已有 Issue，每次只提交一个问题。
+        标题请写清发生场景和具体异常。如果涉及意外扣费，请先停止脚本，无需重复操作。
+  - type: input
+    id: version
+    attributes:
+      label: 软件版本
+      description: 查看软件底栏。无法启动时可填写 EXE 文件名，源码版可填写提交号。
+      placeholder: "例如 v1.0.17 免安装版"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      description: Windows 版本、登录器或浏览器名称、网页及系统缩放比例。
+      placeholder: "Windows 11，Edge，网页 100%，系统 125%"
+    validations:
+      required: true
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: 发生频率
+      options:
+        - 每次发生
+        - 偶尔发生
+        - 仅遇到一次或不宜再次尝试
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 按顺序描述操作。若无法复现，请写下出错前的最后几个动作。
+      placeholder: |
+        1. 打开新局或中途接管，当前倍率为……
+        2. 选择……策略，点击……
+        3. 在……时出现异常
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+      description: 你希望软件如何处理？
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 请注明发生时间、报错原文和实际影响。可在此附上打码后的截图。
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志
+      description: 选择「全部」并点击「复制日志」，粘贴脱敏后的相关行。
+      render: text
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 公开信息检查
+      options:
+        - label: 我已检查正文、日志和附件，确保没有暴露账号、密码、令牌或其他隐私信息。
+          required: true
