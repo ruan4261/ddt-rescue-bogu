@@ -6,7 +6,7 @@ from unittest.mock import Mock, call, patch
 import numpy as np
 
 from rescue_bogu.model import Board, GameState, Move
-from rescue_bogu.play import FULL_MASK, _prepare_round, _read_live, _reset_and_load_round, _verify_click
+from rescue_bogu.play import FULL_MASK, MultiplierMismatch, _prepare_round, _read_live, _reset_and_load_round, _verify_click
 from rescue_bogu.screen_controls import BUTTONS, ScreenControls
 from rescue_bogu.vision import GameVision, VisionError
 
@@ -35,14 +35,37 @@ class LiveRoundTests(unittest.TestCase):
         self.assertEqual(self.controls.read_multiplier(self.frame[88:597, 50:957]), 10)
         for mask in (0, 16):
             self.assertEqual(self.prepare(mask), 10)
-        self.assertEqual(self.prepare(16, ten=False), 10)
+        self.assertEqual(self.prepare(0, ten=False), 10)
         self.window.click.assert_not_called()
 
-    def test_partial_single_round_cannot_buy_ten(self):
+    def test_midgame_mismatch_stops_before_claim_in_either_direction(self):
+        self.put("claim")
+        for actual, ten, warning in [(1, True, "取消勾选"), (10, False, "请勾选")]:
+            self.put(f"multiplier_{actual}")
+            with self.assertRaisesRegex(MultiplierMismatch, warning):
+                self.prepare(16, ten)
+        self.window.click.assert_not_called()
+
+    def test_matching_single_midgame_continues(self):
         self.put("multiplier_1")
-        with self.assertRaisesRegex(VisionError, "本局已进行"):
+        self.assertEqual(self.prepare(16, ten=False), 1)
+        self.window.click.assert_not_called()
+
+    def test_unreadable_midgame_stops(self):
+        with self.assertRaisesRegex(VisionError, "无法确认"):
             self.prepare(16)
         self.window.click.assert_not_called()
+
+    def test_fresh_round_enables_ten_again_after_every_reset(self):
+        self.put("multiplier_1")
+        self.put("ten_blue")
+        fresh = self.frame, GameState(self.board), None
+        with patch("rescue_bogu.play._reset_and_load_round", return_value=fresh) as reset, \
+             patch("rescue_bogu.play._enable_ten") as enable:
+            for mask in (0, FULL_MASK, FULL_MASK):
+                self.assertEqual(self.prepare(mask), 10)
+            self.assertEqual(reset.call_count, 2)
+            self.assertEqual(enable.call_count, 3)
 
     def test_completed_round_resets_before_ten(self):
         self.put("multiplier_1")

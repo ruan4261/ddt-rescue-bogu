@@ -12,7 +12,7 @@ from rescue_bogu.line_planner import HybridPlanner
 from rescue_bogu.model import Board, GameState, legal_moves
 from rescue_bogu.planner import SearchCancelled
 from rescue_bogu.play import run
-from rescue_bogu.records import Recorder, analyze, directories, layout_hash
+from rescue_bogu.records import Recorder, ReplaySettings, analyze, directories, layout_hash
 from rescue_bogu.vision import GameVision
 
 
@@ -114,6 +114,32 @@ class ReplayTests(unittest.TestCase):
         with patch.object(sys, "frozen", True, create=True), patch.object(sys, "executable", str(self.root / "app.exe")):
             self.assertEqual(directories()[0], self.root / "records")
 
+    def test_remember_replay_preferences_and_restore_default(self):
+        with patch("rescue_bogu.records.preferences_path", return_value=self.root / "cfg" / "replay.json"):
+            self.assertEqual(ReplaySettings.load(), ReplaySettings())
+            chosen = ReplaySettings(False, self.root / "测试目录")
+            chosen.save()
+            self.assertEqual(ReplaySettings.load(), chosen)
+            ReplaySettings().save()
+            self.assertEqual(ReplaySettings.load().location, self.root)
+
+    def test_custom_folder_only(self):
+        folder = self.root / "测试目录"
+        notify = Mock()
+        with Recorder(Mock(), notify, ReplaySettings(True, folder)) as rec:
+            rec.start(self.state, self.vision, self.frame, self.hint, {}, 1, 1, 1, False)
+        self.assertEqual(rec.path.parent, folder)
+        self.assertEqual(list(self.root.glob("*.html")), [])
+        notify.assert_called_once_with({"record_dir": folder})
+
+    def test_custom_folder_unavailable_does_not_use_default(self):
+        unavailable = self.root / "file"
+        unavailable.touch()
+        with Recorder(Mock(), settings=ReplaySettings(True, unavailable)) as rec:
+            rec.start(self.state, self.vision, self.frame, self.hint, {}, 1, 1, 1, False)
+        self.assertIsNone(rec.path)
+        self.assertEqual(list(self.root.iterdir()), [unavailable])
+
     def test_candidate_details_come_from_original_simulations(self):
         planner = HybridPlanner(self.board)
         plan = planner.choose_move(self.state, self.hint.clue)
@@ -149,6 +175,13 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(list(self.root.iterdir()), [])
             window.click.assert_not_called()
             args.play = True
+            args.replay_settings = ReplaySettings(False, self.root / "off")
+            with patch("rescue_bogu.play.snapshot") as final, patch("rescue_bogu.records.snapshot") as before:
+                self.assertEqual(run(args, log=Mock()), 0)
+                final.assert_not_called()
+                before.assert_not_called()
+                self.assertEqual(list(self.root.iterdir()), [])
+            args.replay_settings = ReplaySettings()
             self.assertEqual(run(args, log=Mock()), 0)
         files = list(self.root.glob("*.html"))
         self.assertEqual(len(files), 2)

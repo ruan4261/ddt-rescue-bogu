@@ -5,16 +5,17 @@ from argparse import Namespace
 from collections import deque
 from datetime import datetime
 import os
+from pathlib import Path
 import queue
 import threading
 import tkinter as tk
-from tkinter import ttk
+from tkinter import filedialog, ttk
 
 from . import __version__
 from .desktop import list_visible_windows
-from .play import run
+from .play import MultiplierMismatch, run
 from .planner import SearchCancelled
-from .records import directories
+from .records import ReplaySettings
 from .target_images import load_target_images, target_labels
 
 BG = "#EDF2F8"
@@ -46,7 +47,7 @@ def category(text):
         return "通关"
     if text.startswith("国王提示") or "排除 (" in text:
         return "分析"
-    if any(word in text for word in ("重置", "已停止", "已变化", "点券")):
+    if any(word in text for word in ("重置", "已停止", "已变化", "点券", "保存失败", "更新失败")):
         return "提醒"
     return "系统"
 
@@ -65,6 +66,7 @@ class Button(tk.Canvas):
                          bg=PAPER, takefocus=True)
         self.command, self.label, self.colors = command, label, colors
         self.enabled = True
+        self.locked = False
         self.hover = False
         self.bind("<Configure>", self.draw)
         self.bind("<Enter>", lambda e: self.highlight(True))
@@ -76,7 +78,7 @@ class Button(tk.Canvas):
         self.bind("<space>", lambda e: self.invoke())
 
     def invoke(self):
-        if self.enabled:
+        if self.enabled and not self.locked:
             self.command()
 
     def highlight(self, value):
@@ -87,10 +89,11 @@ class Button(tk.Canvas):
         self.delete("all")
         w, h = self.winfo_width(), self.winfo_height()
         base, hover, fg = self.colors if self.enabled else ("#F0F3F7", "#F0F3F7", "#9BAABD")
-        self.configure(cursor="hand2" if self.enabled else "", takefocus=self.enabled)
+        interactive = self.enabled and not self.locked
+        self.configure(cursor="hand2" if interactive else "", takefocus=interactive)
         if self.tk.call("focus") == str(self):
             rounded(self, 0, 0, w, h, 10, "#70B1FE")
-        rounded(self, 2, 2, w-4, h-4, 8, hover if self.hover else base)
+        rounded(self, 2, 2, w-4, h-4, 8, hover if self.hover and interactive else base)
         self.create_text(w/2, h/2, text=self.label, font=font(13, True), fill=fg)
 
 
@@ -99,8 +102,8 @@ class ControlPanel:
         self.root = root
         root.title(f"解救啵咕  ·  控制台  v{__version__}")
         root.configure(bg=BG)
-        root.geometry(f"780x{min(710, max(520, root.winfo_screenheight()-100))}")
-        root.minsize(660, 500)
+        root.geometry(f"880x{min(760, max(610, root.winfo_screenheight()-100))}")
+        root.minsize(660, 610)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.events = queue.Queue()
         self.running = False
@@ -111,10 +114,12 @@ class ControlPanel:
         self.status = tk.StringVar(value="准备就绪")
         self.rounds = tk.StringVar(value="1")
         self.tenfold = tk.BooleanVar(value=False)
+        self.replay = ReplaySettings.load()
         self.filter = tk.StringVar(value="全部")
         self.setup_style()
         self.header()
         self.settings()
+        self.replay_options()
         self.summary()
         self.logs()
         self.refresh()
@@ -202,6 +207,68 @@ class ControlPanel:
         self.cancel.pack(side="right")
         self.cancel.enabled = False
 
+    def replay_options(self):
+        box = self.card(70)
+        box.columnconfigure(2, weight=1)
+        self.save_tab = Button(box, "保存复盘文件", lambda: self.set_saving(True), 116, 42)
+        self.skip_tab = Button(box, "不保存", lambda: self.set_saving(False), 70, 42)
+        self.save_tab.grid(row=0, column=0, padx=(2, 0), pady=4)
+        self.skip_tab.grid(row=0, column=1)
+        path_box = tk.Frame(box, bg=PAPER)
+        path_box.grid(row=0, column=2, sticky="ew", padx=(12, 8))
+        self.path_title = tk.Label(path_box, text="保存位置", bg=PAPER, fg=MUTED, font=font(12, True))
+        self.path_title.pack(anchor="w")
+        self.path_text = tk.StringVar()
+        self.path_field = tk.Entry(path_box, textvariable=self.path_text, state="readonly",
+                                   readonlybackground=PAPER, fg=INK, relief="flat", width=1,
+                                   font=font(13), selectbackground="#CFE3FF", selectforeground=INK)
+        self.path_field.pack(fill="x", pady=(2, 0))
+        self.path_field.bind("<Double-Button-1>", self.open_records)
+        self.choose_btn = Button(box, "更改路径", self.choose_folder, 82)
+        self.choose_btn.grid(row=0, column=3)
+        self.open_btn = Button(box, "打开", self.open_records, 56)
+        self.open_btn.grid(row=0, column=4)
+        self.default_btn = Button(box, "恢复默认", lambda: self.change_folder(None), 76, 36,
+                                  (PAPER, BG, MUTED))
+        self.default_btn.grid(row=0, column=5)
+        self.set_records(self.replay.location)
+        self.draw_tabs()
+
+    def draw_tabs(self):
+        for tab, active in ((self.save_tab, self.replay.enabled), (self.skip_tab, not self.replay.enabled)):
+            tab.colors = (BLUE, "#134DC2", PAPER) if active else ("#EDF2F8", "#DCE8FF", MUTED)
+            tab.draw()
+
+    def set_saving(self, enabled):
+        if self.running or self.replay.enabled == enabled:
+            return
+        self.replay = ReplaySettings(enabled, self.replay.folder)
+        self.draw_tabs()
+        self.persist_replay()
+        self.log("已开启复盘保存。" if enabled else "已关闭复盘保存，已有文件保持不变。")
+
+    def persist_replay(self):
+        try:
+            self.replay.save()
+        except OSError as exc:
+            self.log(f"复盘设置仅本次生效，无法记住设置。{exc}", "提醒")
+
+    def choose_folder(self):
+        if self.running:
+            return
+        start = self.record_dir if self.record_dir.is_dir() else self.record_dir.parent
+        path = filedialog.askdirectory(parent=self.root, title="选择复盘文件保存位置", initialdir=str(start))
+        if path:
+            self.change_folder(Path(path))
+
+    def change_folder(self, folder):
+        if self.running:
+            return
+        self.replay = ReplaySettings(self.replay.enabled, folder)
+        self.set_records(self.replay.location)
+        self.persist_replay()
+        self.log(f"复盘保存位置已更新为 {self.record_dir}")
+
     def summary(self):
         box = self.card(82)
         for i, (key, text) in enumerate([("round","已通关 / 目标"), ("step","本局操作"), ("cleared","已去冰"),
@@ -248,20 +315,15 @@ class ControlPanel:
             self.view.tag_configure(kind, foreground=color, font=font(13, True))
         self.footer = tk.StringVar()
         tk.Label(self.root, textvariable=self.footer, bg=BG, fg=MUTED, font=font(12),
-                 anchor="w").pack(fill="x", padx=23, pady=(6, 0))
-        self.record_link = tk.Label(self.root, bg=BG, fg=BLUE, font=font(12), anchor="w",
-                                    justify="left", cursor="hand2", takefocus=True)
-        self.record_link.pack(fill="x", padx=23, pady=(0, 7))
-        self.record_link.bind("<Configure>", lambda e: self.record_link.configure(wraplength=max(1, e.width-8)))
-        for event in ("<Button-1>", "<Return>"):
-            self.record_link.bind(event, self.open_records)
-        self.set_records(directories()[0])
+                 anchor="w").pack(fill="x", padx=23, pady=7)
 
     def set_records(self, folder):
         self.record_dir = folder
-        self.record_link.configure(text=f"复盘保存位置    {folder}    ↗")
+        self.path_text.set(str(folder))
+        self.path_title.configure(text="保存位置" if folder == self.replay.location else "保存位置（备用目录）")
+        self.path_field.after_idle(lambda: self.path_field.xview_moveto(1))
 
-    def open_records(self, event):
+    def open_records(self, event=None):
         try:
             self.record_dir.mkdir(parents=True, exist_ok=True)
             os.startfile(self.record_dir)
@@ -341,9 +403,12 @@ class ControlPanel:
 
     def busy(self, running):
         self.running = running
-        for btn in (self.preview, self.play, self.reload, self.cancel):
+        for btn in (self.preview, self.play, self.reload, self.cancel, self.choose_btn, self.default_btn):
             btn.enabled = running if btn is self.cancel else not running
             btn.draw()
+        for tab in (self.save_tab, self.skip_tab):
+            tab.locked = running
+            tab.draw()
         self.combo.configure(state="disabled" if running else "readonly")
         self.spin.configure(state="disabled" if running else "normal")
         self.ten_box.configure(state="disabled" if running else "normal")
@@ -364,7 +429,7 @@ class ControlPanel:
             return
         args = Namespace(window_title=w.title, window_pid=w.pid, window_handle=w.hwnd,
                          play=play, rounds=n, tenfold=play and self.tenfold.get(),
-                         target_labels=labels, exact_planner=False,
+                         target_labels=labels, exact_planner=False, replay_settings=self.replay,
                          poll_interval=0.25, verify_timeout=2.5, startup_timeout=5.0)
         self.stop = threading.Event()
         self.busy(True)
@@ -383,6 +448,8 @@ class ControlPanel:
             self.events.put(("done", "任务结束" if args.play else "预览完成"))
         except SearchCancelled:
             self.events.put(("done", "已停止"))
+        except MultiplierMismatch as exc:
+            self.events.put(("mismatch", str(exc)))
         except Exception as exc:
             self.events.put(("error", str(exc)))
 
@@ -410,12 +477,12 @@ class ControlPanel:
                             self.metrics[key].set(f"{data}{suffix}")
                 else:
                     self.busy(False)
-                    if event == "error":
-                        self.status.set("运行异常")
+                    if event in ("error", "mismatch"):
+                        self.status.set("倍率不符，已停止" if event == "mismatch" else "运行异常")
                         self.badge.configure(fg="#FFACB8")
                         self.filter.set("全部")
                         self.render()
-                        self.log(value, "异常")
+                        self.log(value, "提醒" if event == "mismatch" else "异常")
                     elif self.stop.is_set():
                         self.status.set("已停止")
                         self.log("已停止操作。", "提醒")

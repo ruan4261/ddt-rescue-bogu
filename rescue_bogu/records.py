@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from functools import lru_cache
 import hashlib
@@ -34,6 +34,44 @@ def directories():
     root = (Path(sys.executable).parent if getattr(sys, "frozen", False)
             else Path(__file__).resolve().parents[1])
     return root / "records", Path.home() / "Documents" / "解救啵咕" / "records"
+
+
+def preferences_path():
+    base = os.getenv("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+    return Path(base) / "解救啵咕" / "replay.json"
+
+
+@dataclass(frozen=True)
+class ReplaySettings:
+    enabled: bool = True
+    folder: Path | None = None
+
+    @property
+    def location(self):
+        return self.folder or directories()[0]
+
+    @classmethod
+    def load(cls):
+        try:
+            data = json.loads(preferences_path().read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
+                return cls()
+            folder = Path(data["folder"]) if data.get("folder") else None
+            return cls(data["enabled"], folder if folder and folder.is_absolute() else None)
+        except (OSError, ValueError, TypeError):
+            return cls()
+
+    def save(self):
+        path = preferences_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = dict(enabled=self.enabled, folder=str(self.folder) if self.folder else None)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(content, f, ensure_ascii=False)
+        try:
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def reserve(folder, digest):
@@ -169,9 +207,10 @@ def analyze(state, clue, plan, planner):
 
 
 class Recorder:
-    def __init__(self, log, on_progress=None):
+    def __init__(self, log, on_progress=None, settings=None):
         self.log = log
         self.on_progress = on_progress
+        self.settings = settings or ReplaySettings()
         self.data = self.path = None
 
     def __enter__(self):
@@ -188,6 +227,8 @@ class Recorder:
         self.log(message)
 
     def start(self, state, vision, frame, hint, labels, number, rounds, multiplier, ten):
+        if not self.settings.enabled:
+            return
         digest = layout_hash(state.board)
         self.path = None
         self.data = dict(schema=1, version=__version__, started=now(), result="记录中",
@@ -232,7 +273,10 @@ class Recorder:
         # Select a directory only on the first successful write. All later
         # snapshots must replace exactly that file, even after a sharing error.
         new = self.path is None
-        folders = dict.fromkeys(directories()) if new else (self.path.parent,)
+        if new:
+            folders = (self.settings.folder,) if self.settings.folder else dict.fromkeys(directories())
+        else:
+            folders = (self.path.parent,)
         for folder in folders:
             tmp = destination = None
             try:

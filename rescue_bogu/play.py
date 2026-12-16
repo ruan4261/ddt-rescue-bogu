@@ -309,6 +309,19 @@ def _enable_ten(window, vision, controls, args, frame, log, stop_event):
     raise VisionError("未能读到当前解救倍数 ×10，请核对游戏画面。已停止，不会重复确认。")
 
 
+class MultiplierMismatch(VisionError):
+    """The ongoing round does not match the requested mode."""
+
+
+def _check_midgame_multiplier(multiplier, ten):
+    if multiplier not in (1, 10):
+        raise VisionError("无法确认当前解救倍数，已停止。请检查游戏画面。")
+    if ten and multiplier == 1:
+        raise MultiplierMismatch("本局已进行，当前为 1 倍。请取消勾选“开启十倍解救”，完成本局后再开启。")
+    if not ten and multiplier == 10:
+        raise MultiplierMismatch("本局已开启 10 倍解救，每步消耗 10 次。请勾选“开启十倍解救”再接管，或手动完成本局。")
+
+
 def _prepare_round(window, vision, controls, args, log, stop_event, update, number, ten, record=None):
     vision.round_board = None
     frame, initial, initial_hint = _read_live(window, vision, args, stop_event)
@@ -318,21 +331,23 @@ def _prepare_round(window, vision, controls, args, log, stop_event, update, numb
             log("接手时已全部通关，旧局不计入目标，先重置区域。")
         frame, initial, initial_hint = _reset_and_load_round(window, vision, controls, args, log, stop_event, frame)
     vision.round_board = initial.board
+    multiplier = controls.read_multiplier(frame)
+    if initial.rescued_mask:
+        _check_midgame_multiplier(multiplier, ten)
     if record:
         record.start(initial, vision, frame, initial_hint, getattr(args, "target_labels", None),
-                     number, args.rounds, controls.read_multiplier(frame), ten)
-    if ten and initial.rescued_mask and controls.read_multiplier(frame) != 10:
-        raise VisionError("本局已进行且未确认十倍，请关闭十倍解救或先通关本局。")
+                     number, args.rounds, multiplier, ten)
     if number == 1 and controls.matches(frame, "claim"):
         _button_click(window, vision, (869, 384), stop_event)
         log("已尝试领取每日活跃奖励 5 次。")
         frame, initial, _ = _read_live(window, vision, args, stop_event, settle=1.0)
-    if controls.read_multiplier(frame) == 10:
+        multiplier = controls.read_multiplier(frame)
+        if initial.rescued_mask:
+            _check_midgame_multiplier(multiplier, ten)
+    if multiplier == 10:
         log("当前解救倍数 ×10，继续本局，跳过开启。")
         return 10
     if ten:
-        if initial.rescued_mask:
-            raise VisionError("棋盘已变化，请关闭十倍解救或先通关本局。")
         update(status="开启十倍")
         _enable_ten(window, vision, controls, args, frame, log, stop_event)
         return 10
@@ -364,7 +379,7 @@ def run(
     on_state=None,
     on_progress=None,
 ) -> int:
-    with Recorder(log, on_progress) as record:
+    with Recorder(log, on_progress, getattr(args, "replay_settings", None)) as record:
         return _run(args, record.event, stop_event, on_state, on_progress, record)
 
 
@@ -401,7 +416,8 @@ def _run(args, log, stop_event, on_state, on_progress, record):
         factor = 1
         if args.play:
             factor = _prepare_round(window, vision, controls, args, log, stop_event, update, number, ten, record)
-            record.data["multiplier"] = factor
+            if record.data is not None:
+                record.data["multiplier"] = factor
             if factor == 10 and not ten:
                 goal += 9
                 update(round=f"{completed} / {goal}")
@@ -435,7 +451,8 @@ def _run(args, log, stop_event, on_state, on_progress, record):
             update(status="复核画面")
             check, latest, latest_hint = _read_live(window, vision, args, stop_event, confirmed=confirmed)
             if latest_hint is None or _snapshot_key(latest, latest_hint) != _snapshot_key(state, hint):
-                record.mark("画面变化，未点击", persist=True, recheck=snapshot(vision, check, latest, latest_hint))
+                if record.data is not None:
+                    record.mark("画面变化，未点击", persist=True, recheck=snapshot(vision, check, latest, latest_hint))
                 retries += 1
                 if retries >= 4:
                     raise VisionError("棋盘或提示反复变化，已丢弃过期建议。")
@@ -447,8 +464,6 @@ def _run(args, log, stop_event, on_state, on_progress, record):
                 record.mark("次数不足，未点击")
                 record.finish("次数不足")
                 return 0
-            if factor == 10 and controls.read_multiplier(check) != 10:
-                raise VisionError("无法确认当前十倍倍率，已停止解救。")
             move = plan.move
             selected = _validate_planned_move(latest, clue, move, describe_target)
             x, y = vision.click_point(move)
@@ -498,7 +513,8 @@ def _run(args, log, stop_event, on_state, on_progress, record):
         if factor == 10:
             log(f"通关确认   折算进度 +10   ·   {completed}/{goal} 局")
         log(f"通关确认   第 {number}/{rounds} 局   ·   49 格全部去冰   ·   本次操作 {moves} 步")
-        record.finish("胜利", final=snapshot(vision, end_frame, GameState(read.board, read.rescued_mask), None))
+        if record.data is not None:
+            record.finish("胜利", final=snapshot(vision, end_frame, GameState(read.board, read.rescued_mask), None))
     return 0
 
 
