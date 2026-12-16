@@ -50,7 +50,7 @@ def check_update(current=__version__) -> UpdateStatus:
     try:
         latest = _latest_tag()
     except (OSError, HTTPException, ValueError):
-        return UpdateStatus("无法访问最新版本")
+        return UpdateStatus("检查更新失败")
     if latest is None:
         return UpdateStatus("GitHub 暂无正式版本")
     version, tag = latest

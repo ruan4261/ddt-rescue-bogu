@@ -73,11 +73,11 @@ class ControlTests(unittest.TestCase):
 
         p = self.panel
         self.root.geometry("660x640")
-        p.events.put(("update", UpdateStatus("无法访问最新版本")))
+        p.events.put(("update", UpdateStatus("检查更新失败")))
         with patch.object(self.root, "after"):
             p.poll()
         self.root.update()
-        self.assertEqual(p.update_label.cget("text"), "无法访问最新版本")
+        self.assertEqual(p.update_label.cget("text"), "检查更新失败")
         for widget in (p.version_label, p.update_label, p.repo_link, p.bug_link):
             self.assertTrue(widget.winfo_ismapped())
             self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth())

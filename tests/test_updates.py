@@ -33,7 +33,7 @@ class UpdateTests(unittest.TestCase):
             ([{"name": "v1.0.8"}], "高于"),
             ([], "暂无"),
             ([{"name": "v2.0.0/../../"}], "暂无"),
-            ({"message": "invalid"}, "无法访问最新版本"),
+            ({"message": "invalid"}, "检查更新失败"),
         ]:
             with self.subTest(data=data):
                 fetch.return_value = response(data)
@@ -53,5 +53,5 @@ class UpdateTests(unittest.TestCase):
             with self.subTest(error=error):
                 fetch.side_effect = error
                 status = check_update()
-                self.assertEqual(status.message, "无法访问最新版本")
+                self.assertEqual(status.message, "检查更新失败")
                 self.assertIsNone(status.release_url)
