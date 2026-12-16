@@ -68,7 +68,7 @@ const row=(arr,cls='',i=null)=>'<tr class="'+cls+'"'+(i==null?'':' data-i="'+i+'
 const steps=D.steps, done=steps.filter(s=>s.after), total=steps.length+(D.final?1:0);
 const time=t=>t.slice(11,19), added=done.reduce((a,s)=>a+s.changed.length,0);
 let index=steps.length?1:0, after=true, tab=0, timer=null, selected=null;
-$('meta').textContent=D.started.slice(0,19).replace('T',' ')+'   ·   v'+D.version+'   ·   '+(D.midgame?'中途接管':'开局接管');
+$('meta').textContent=D.started.slice(0,19).replace('T',' ')+'   ·   v'+D.version+'   ·   '+(D.strategy||'尚未求解')+'   ·   '+(D.midgame?'中途接管':'开局接管');
 $('hash').textContent='布局  '+D.layout_hash.slice(0,8);$('hash').title=D.layout_hash;
 $('metrics').innerHTML=[['对局结果',esc(D.result)],['本局倍率',D.multiplier?'×'+D.multiplier:'—'],['成功解救',done.length+' 步'],['累计新救',added+' 格'],['平均求解',done.length?fmt(done.reduce((a,s)=>a+s.ms,0)/done.length,0)+' ms':'—']].map(([k,v])=>'<div><small>'+k+'</small><strong>'+v+'</strong></div>').join('');
 if(D.detail){$('note').hidden=false;$('note').textContent=D.detail}
@@ -95,7 +95,7 @@ function detail(s,r){
  const better=s.candidates.filter(c=>c.target===r.target&&c.live.length>r.live.length&&r.live.every(l=>c.live.includes(l)));
  html+='<p>以下同类落点能推进以上所有有效路线，并保留额外路线　'+better.map(c=>pos(c.cell)).join('、')+'</p>'
  }
- if(paired)html+='<p>首轮平均 '+fmt(r.first_mean)+'　最终平均 '+fmt(r.estimate)+'　标准差 '+fmt(r.stddev)+'</p><p>对比终选最低均值格 '+pos(s.leader)+'，共同样本 '+paired.n+' 次，平均差 '+fmt(paired.gap,4)+'，配对标准误 '+fmt(paired.error,4)+'</p>';
+ if(paired)html+='<p>首轮平均 '+fmt(r.first_mean)+'　最终平均 '+fmt(r.estimate)+'　标准差 '+fmt(r.stddev)+'</p><p>对比终选领先格 '+pos(s.leader)+'，共同样本 '+paired.n+' 次，'+(s.config.strategy==='aggressive'?'早胜分落后 ':'平均多用步数 ')+fmt(paired.gap,4)+'，配对标准误 '+fmt(paired.error,4)+'</p>';
  if(hist.length){
   html+='<b>通关步数分布 · 含本步</b>'+hist.map(([n,v])=>'<div class="hist"><span>'+n+' 步</span><i style="width:'+v/max*100+'%"></i><span>'+v+' · '+fmt(100*v/r.count,1)+'%</span></div>').join('');
   html+='<details><summary>原始样本 · '+r.count+' 次</summary><div class="scroll">'+r.samples.join(' · ')+'</div></details>';
@@ -106,10 +106,10 @@ function decisions(s){
  if(!s)return '<p>选择时间线中的一步，查看当时的全部候选落点。</p>'+timeline();
  const rows=s.candidates;
  return '<div class="bar"><h2>合法落点 · '+rows.length+'</h2><small class="push">点击行查看详情，悬停定位</small></div>'+
- table('落点|目标|新救|连线估值|均值¹|样本|筛选结果',rows.map((r,i)=>row([pos(r.cell),names[r.target],r.effect.length,fmt(r.route),s.config&&!r.count&&!r.wins.length?'—':fmt(r.estimate),r.count,r.status],s.chosen===r.cell?'selected':'',i)))+
- '<small>¹ 含本步，越小越好。不同样本量的均值仅供参考，未模拟的必胜格记为 1。两步连线估值单独列出。</small><div id="detail"></div>'+
+ table('落点|目标|新救|连线估值|均值¹|早胜分|样本|筛选结果',rows.map((r,i)=>row([pos(r.cell),names[r.target],r.effect.length,fmt(r.route),s.config&&!r.count&&!r.wins.length?'—':fmt(r.estimate),fmt(r.early,4),r.count,r.status],s.chosen===r.cell?'selected':'',i)))+
+ '<small>¹ 含本步，越小越好。不同样本量的均值仅供参考，未模拟的必胜格记为 1。三步连线估值单独列出。偏激进优先早胜分，每多一步得分乘 '+s.early_discount+'，取模拟平均，越高越好。偏保守优先平均步数。</small><div id="detail"></div>'+
  '<details><summary>求解参数与筛选规则</summary><p>'+s.planner+' · '+(s.time_limited?'达到时限':'正常结束')+'</p>'+
- (s.config?'<p>随机种子 '+s.config.seed+'　首轮 '+s.config.rollouts+'　追加预算 '+s.config.refinement_budget+'　搜索上限 '+s.budget_s+' 秒　最大深度 '+s.config.max_depth+'</p><p>可操作提示等概率。各落点共用同一批随机序列，首轮按 2.5 个配对标准误筛选。国王提示额外保留全部国王格与最佳普通格。最终在 1 个标准误内优先多救，再按连线估值排序。</p>':'')+
+ (s.config?'<p>随机种子 '+s.config.seed+'　首轮 '+s.config.rollouts+'　追加预算 '+s.config.refinement_budget+'　搜索上限 '+s.budget_s+' 秒　模拟步数上限 '+s.config.max_depth+'</p><p>提示按每类未救目标数量占比抽取。各落点共用同一批随机序列，首轮按 2.5 个配对标准误筛选。国王提示额外保留全部国王格与最佳普通格。最终在 1 个标准误内优先多救，再按连线估值排序。</p>':'')+
  '<p>原始样本序列保存在导出的 JSON 中。</p></details>';
 }
 function timeline(){

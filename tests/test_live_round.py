@@ -88,7 +88,7 @@ class LiveRoundTests(unittest.TestCase):
         for free, popup in [(True, False), (False, True), (False, False), (True, True)]:
             with self.subTest(free=free, popup=popup):
                 window = Mock()
-                window.capture.side_effect = ([dialog] if popup else []) + [fresh, fresh]
+                window.capture.side_effect = ([dialog, dialog] if popup else []) + [fresh, fresh]
                 before = fresh.copy()
                 if not free:
                     before[168:192, 615:654] = 0

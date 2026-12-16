@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from bisect import bisect_right
+from itertools import accumulate
 import math
 import random
 from threading import Event
@@ -19,6 +21,15 @@ from .model import (
 from .rollout import FULL_MASK, KING, RolloutPolicy
 
 
+STRATEGIES = {"aggressive": "偏激进", "conservative": "偏保守"}
+EARLY_DISCOUNT = 0.88
+
+
+def early_score(steps: int) -> float:
+    """Earlier wins earn more, with diminishing penalties for long games."""
+    return EARLY_DISCOUNT ** (steps - 1)
+
+
 class SearchCancelled(RuntimeError):
     """A pending calculation was stopped before it could return a move."""
 
@@ -33,8 +44,11 @@ class PlannerConfig:
     seed: int = 1
     clue_weights: tuple[float, ...] | None = None
     refinement_budget: int = 0
+    strategy: str = "aggressive"
 
     def __post_init__(self) -> None:
+        if self.strategy not in STRATEGIES:
+            raise ValueError("unknown strategy")
         if self.rollouts < 1:
             raise ValueError("rollouts must be at least 1")
         if self.refinement_budget < 0:
@@ -59,17 +73,18 @@ class PlanningResult:
     route_scores: tuple[tuple[Move, float], ...] = ()
     finalists: tuple[Move, ...] = ()
     close: tuple[Move, ...] = ()
+    early_scores: tuple[tuple[Move, float], ...] = ()
     costs: tuple[tuple[Move, tuple[int, ...]], ...] = field(default=(), repr=False, compare=False)
 
 
-def _competitive(samples: dict[Move, list[int]], errors: float) -> list[Move]:
+def _competitive(samples: dict[Move, list[float]], errors: float) -> list[Move]:
     """Keep moves close to the leader using paired differences as a noise estimate."""
-    leader = min(samples, key=lambda m: sum(samples[m]))
+    leader = max(samples, key=lambda m: sum(samples[m]))
     reference = samples[leader]
     count = len(reference)
     close = []
     for move, costs in samples.items():
-        differences = [a - b for a, b in zip(costs, reference)]
+        differences = [b - a for a, b in zip(costs, reference)]
         gap = sum(differences) / count
         variance = sum((d - gap) ** 2 for d in differences) / max(1, count - 1)
         if gap <= errors * math.sqrt(variance / count):
@@ -91,6 +106,12 @@ class Planner:
         self.stop_event = stop_event
         self.policy = policy
 
+    def _scores(self, samples):
+        # Both objectives maximize utility. The conservative policy charges
+        # every extra click equally, even in the slow tail.
+        score = early_score if self.config.strategy == "aggressive" else lambda steps: -steps
+        return {m: list(map(score, costs)) for m, costs in samples.items()}
+
     def _tapes(self, rng: random.Random, count: int) -> list[list[float]]:
         depth = self.config.max_depth - 1
         tapes = [[rng.random() for _ in range(depth)] for _ in range(count)]
@@ -111,6 +132,7 @@ class Planner:
         *,
         route_plan: PlanningResult | None = None,
         deadline: float = math.inf,
+        replies: dict[tuple[int, TargetType], int] | None = None,
     ) -> PlanningResult:
         clue = TargetType(clue)
         forbidden = forbidden_moves or set()
@@ -124,8 +146,8 @@ class Planner:
             if has_won(state.rescued_mask | effects[move]):
                 return PlanningResult(move, 1.0, 0, ((move, 1.0),))
 
-        if self.policy is None or self.policy.board != state.board:
-            self.policy = RolloutPolicy(state.board)
+        if self.policy is None or self.policy.board != state.board or self.policy.initial != frozen:
+            self.policy = RolloutPolicy(state.board, frozen)
         policy = self.policy
         dominated = policy.dominated_moves(frozen, clue, actions)
         actions = [m for m in actions if m not in dominated]
@@ -146,9 +168,11 @@ class Planner:
         # Restart for each decision so preview and auto-play use identical draws.
         rng = random.Random(self.config.seed)
         samples = {m: [] for m in candidates}
-        transitions: dict[tuple[int, TargetType], int] = {}
+        # Seed the simulated continuation with the deeper first replies.
+        transitions = dict(replies or {})
+        distributions = {}
         tapes = self._tapes(rng, self.config.rollouts)
-        finished = self._simulate(policy, frozen, effects, samples, tapes, transitions, deadline)
+        finished = self._simulate(policy, frozen, effects, samples, tapes, transitions, distributions, deadline)
         if not samples[candidates[0]]:
             # Not even one complete block. Return the route choice without
             # inventing a simulation mean from an uneven or empty sample.
@@ -158,27 +182,31 @@ class Planner:
                            route_scores=route_plan.candidate_estimates)
         finalists = samples
         if finished and self.config.refinement_budget and len(candidates) > 1:
-            keep = set(_competitive(samples, errors=2.5))
+            scores = self._scores(samples)
+            keep = set(_competitive(scores, errors=2.5))
             # Always compare every King center and the best single-cell option
             # on the larger common sample, even if the first batch was noisy.
             if clue == KING:
                 keep.update(m for m in candidates if state.board.cells[m.index] == KING)
                 singles = [m for m in candidates if state.board.cells[m.index] != KING]
                 if singles:
-                    keep.add(min(singles, key=lambda m: sum(samples[m])))
+                    keep.add(max(singles, key=lambda m: sum(scores[m])))
             finalists = {m: samples[m] for m in candidates if m in keep}
             batches = min(15, self.config.refinement_budget // (len(finalists) * len(tapes)))
             if len(finalists) > 1 and batches:
                 extra = self._tapes(rng, batches * len(tapes))
-                finished = self._simulate(policy, frozen, effects, finalists, extra, transitions, deadline)
+                finished = self._simulate(policy, frozen, effects, finalists, extra, transitions, distributions, deadline)
 
         means = {m: sum(costs) / len(costs) for m, costs in samples.items()}
-        ranked = sorted(means.items(), key=lambda pair: pair[1])
-        best = min(finalists, key=means.get)
+        scores = self._scores(samples)
+        utility = {m: sum(values) / len(values) for m, values in scores.items()}
+        early = {m: sum(map(early_score, values)) / len(values) for m, values in samples.items()}
+        ranked = sorted(means.items(), key=lambda pair: -utility[pair[0]])
+        best = max(finalists, key=utility.get)
         close = [best]
         if route_plan is not None:
             # Within the sampling noise prefer more actual clears, then route order.
-            close = _competitive(finalists, errors=1.0)
+            close = _competitive({m: scores[m] for m in finalists}, errors=1.0)
             best = max(close, key=lambda m: effects[m].bit_count())
         return PlanningResult(
             best, means[best], len(samples[best]), tuple(ranked),
@@ -187,6 +215,7 @@ class Planner:
             dominated=tuple(sorted(dominated)),
             route_scores=route_plan.candidate_estimates if route_plan else (),
             finalists=tuple(finalists), close=tuple(close),
+            early_scores=tuple(early.items()),
             costs=tuple((m, tuple(costs)) for m, costs in samples.items()),
         )
 
@@ -198,6 +227,7 @@ class Planner:
         samples: dict[Move, list[int]],
         tapes: list[list[float]],
         transitions: dict[tuple[int, TargetType], int],
+        distributions: dict[int, tuple],
         deadline: float,
     ) -> bool:
         starts = [(frozen ^ effects[move], costs) for move, costs in samples.items()]
@@ -214,11 +244,18 @@ class Planner:
                 return False
             for mask, costs in starts:
                 for step, draw in enumerate(tape, 2):
-                    clues = policy.active(mask)
-                    if self.config.clue_weights is None:
-                        hint = clues[int(draw * len(clues))]
-                    else:
-                        hint = self._weighted_clue(clues, draw)
+                    # A cross can remove several classes. Recompute the CDF
+                    # for the actual successor, shared across candidates.
+                    cumulative = distributions.get(mask)
+                    if cumulative is None:
+                        counts = policy.counts(mask)
+                        weights = self.config.clue_weights
+                        if weights is not None:
+                            tickets = tuple(n * max(0, w) for n, w in zip(counts, weights))
+                            if sum(tickets):
+                                counts = tickets
+                        cumulative = distributions[mask] = tuple(accumulate(counts))
+                    hint = bisect_right(cumulative, draw * cumulative[-1])
                     key = (mask, hint)
                     after = transitions.get(key)
                     if after is None:
@@ -230,16 +267,3 @@ class Planner:
                 else:
                     costs.append(self.config.max_depth + 1)
         return True
-
-    def _weighted_clue(self, clues: tuple[TargetType, ...], draw: float) -> TargetType:
-        weights = self.config.clue_weights
-        assert weights is not None
-        total = sum(max(0.0, weights[c]) for c in clues)
-        if not total:
-            return clues[int(draw * len(clues))]
-        threshold = draw * total
-        for c in clues:
-            threshold -= max(0.0, weights[c])
-            if threshold < 0:
-                return c
-        return clues[-1]

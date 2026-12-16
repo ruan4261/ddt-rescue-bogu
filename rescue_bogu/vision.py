@@ -6,7 +6,7 @@ templates and color histograms. Ice detection uses the crystal rim and edges.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .model import BOARD_SIZE, Board, GameState, TargetType, move_effect
@@ -17,6 +17,10 @@ ASSET_DIR = Path(__file__).with_name("assets")
 
 class VisionError(RuntimeError):
     """Raised when frame geometry or image data cannot be parsed."""
+
+
+class InputConflict(VisionError):
+    """Foreground or pointer changed before sending any input."""
 
 
 @dataclass(frozen=True)
@@ -59,6 +63,10 @@ class VisionConfig:
     reset_confirm_point: tuple[int, int] = (426, 372)
 
 
+CLIENT_CONFIG = replace(VisionConfig(), reference_height=600, first_cell_center_y=148.0,
+                        hint_box=(665, 136, 795, 258), reset_button_point=(733, 273),
+                        reset_confirm_point=(426, 344))
+
 PANEL_CROP_CONFIG = VisionConfig(
     reference_width=907,
     reference_height=509,
@@ -93,14 +101,14 @@ class GameVision:
 
     def _activate_layout(self, frame) -> None:
         height, width = frame.shape[:2]
-        if (
-            self._base_config == VisionConfig()
-            and 800 <= width < 950
-            and 480 <= height < 570
-        ):
-            self._active_config = PANEL_CROP_CONFIG
-        else:
-            self._active_config = self._base_config
+        self._active_config = self._base_config
+        if self._base_config == VisionConfig():
+            if (width, height) == (907, 509):
+                self._active_config = PANEL_CROP_CONFIG
+            elif (width, height) == (1000, 600):
+                self._active_config = CLIENT_CONFIG
+            elif (width, height) != (1000, 628):
+                raise VisionError(f"窗口尺寸 {width}×{height} 不符合固定游戏布局，等待恢复。")
         self._frame_shape = (height, width)
 
     def _load_dependencies_and_templates(self) -> None:
@@ -229,6 +237,8 @@ class GameVision:
     def changed_cells(self, before, after, state: GameState, clue: TargetType, move) -> tuple[int, ...]:
         """Return predicted cells that now look cleared, not merely different."""
 
+        if before.shape != after.shape:
+            raise VisionError("确认去冰时画面尺寸发生变化。")
         self._activate_layout(after)
         self._assert_no_focus_overlay(after)
         affected = move_effect(state.board, move.index, clue) & ~state.rescued_mask

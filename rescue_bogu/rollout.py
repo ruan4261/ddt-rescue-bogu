@@ -15,8 +15,8 @@ ALL_CLUES = tuple(TargetType)
 FULL_MASK = (1 << CELL_COUNT) - 1
 
 
-def _line_costs(board: Board, line: tuple[int, ...]) -> dict[int, float]:
-    """Mean clicks for a single line under seven equally likely clues.
+def _line_costs(board: Board, line: tuple[int, ...], outside: tuple[int, ...]) -> dict[int, float]:
+    """Single-line heuristic with off-line counts held at the current position.
 
     Keys are sets of still-frozen cells using their actual board bits. Future
     crosses centered on this line count here. Off-line centers are evaluated
@@ -28,6 +28,7 @@ def _line_costs(board: Board, line: tuple[int, ...]) -> dict[int, float]:
         for previous in tuple(costs):
             frozen = previous | (1 << index)
             ordinary = [math.inf] * int(KING)
+            weights = list(outside)
             wildcard = king_clue = math.inf
             bits = frozen
             while bits:
@@ -35,6 +36,7 @@ def _line_costs(board: Board, line: tuple[int, ...]) -> dict[int, float]:
                 bits ^= bit
                 pos = bit.bit_length() - 1
                 target = board.cells[pos]
+                weights[target] += 1
                 single = costs[frozen ^ bit]
                 if target == KING:
                     wildcard = min(wildcard, single)
@@ -44,13 +46,13 @@ def _line_costs(board: Board, line: tuple[int, ...]) -> dict[int, float]:
                 king_clue = min(king_clue, costs[frozen & ~move_effect(board, pos, KING)])
 
             # An unusable clue advances another line. Eliminate these self-loops.
-            total = 7.0 + king_clue
-            progressing = 1
-            for same_type in ordinary:
+            total = sum(weights) + weights[KING] * king_clue
+            progressing = weights[KING]
+            for weight, same_type in zip(weights, ordinary):
                 best = min(same_type, wildcard)
                 if best < math.inf:
-                    total += best
-                    progressing += 1
+                    total += weight * best
+                    progressing += weight
             costs[frozen] = total / progressing
     return costs
 
@@ -58,8 +60,9 @@ def _line_costs(board: Board, line: tuple[int, ...]) -> dict[int, float]:
 class RolloutPolicy:
     """Greedy continuation policy. All masks here denote frozen cells."""
 
-    def __init__(self, board: Board) -> None:
+    def __init__(self, board: Board, frozen: int = FULL_MASK) -> None:
         self.board = board
+        self.initial = frozen
         self.classes = tuple(
             sum(1 << i for i, cell in enumerate(board.cells) if cell == target)
             for target in TargetType
@@ -68,7 +71,10 @@ class RolloutPolicy:
             FULL_MASK if clue == KING else self.classes[clue] | self.classes[KING]
             for clue in TargetType
         )
-        self.line_costs = tuple(_line_costs(board, line) for line in WINNING_LINES)
+        self.line_costs = tuple(
+            _line_costs(board, line, self.counts(frozen & ~mask))
+            for line, mask in zip(WINNING_LINES, WINNING_LINE_MASKS)
+        )
         # Stronger pressure on near-complete lines, with smaller contributions
         # from secondary routes. A completed line beats every other action.
         values = [
@@ -96,10 +102,14 @@ class RolloutPolicy:
                     options.append((1 << i, effect, self.actions[effect]))
             self.options.append(options)
 
+    def counts(self, frozen: int) -> tuple[int, ...]:
+        return tuple((mask & frozen).bit_count() for mask in self.classes)
+
+    def distribution(self, frozen: int):
+        return ((c, n) for c, n in zip(ALL_CLUES, self.counts(frozen)) if n)
+
     def active(self, frozen: int) -> tuple[TargetType, ...]:
-        if frozen & self.classes[KING]:
-            return ALL_CLUES
-        return tuple(c for c in ALL_CLUES if self.legal[c] & frozen)
+        return tuple(c for c, _ in self.distribution(frozen))
 
     def finishing_cells(self, frozen: int) -> int:
         """Frozen ordinary cells whose clue already wins elsewhere.

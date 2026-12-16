@@ -12,6 +12,7 @@ ASSET_DIR = Path(__file__).with_name("assets") / "ui"
 COUNT_ROI = (758, 324, 798, 351)
 FREE_RESET_ROI = (665, 256, 704, 280)
 RESET_TEXT_ROI = (394, 286, 612, 322)
+RESET_COST_ROI = (462, 296, 494, 315)
 POINT_CHECK_ROI = (421, 323, 444, 348)
 BOUND_POINT_CHECK_ROI = (521, 323, 545, 348)
 CONFIRM_BUTTON_ROI = (383, 351, 468, 392)
@@ -27,12 +28,17 @@ BUTTONS = {
 }
 
 
+class SecondaryPasswordRequired(RuntimeError):
+    """A confirmed lock dialog always ends the task, without retrying input."""
+
+
 @dataclass(frozen=True)
 class ResetDialogRead:
     text_template_score: float
     point_unchecked_score: float
     bound_checked_score: float
     confirm_button_score: float
+    cost_score: float
 
 
 class ScreenControls:
@@ -55,17 +61,32 @@ class ScreenControls:
             if image is None:
                 raise RuntimeError(f"缺少弹窗模板：{path}")
             self._templates[name] = image
+        self._templates["reset_cost"] = self._templates["reset_text"][10:29, 68:100]
+        with np.load(ASSET_DIR / "secondary_lock.npz", allow_pickle=False) as features:
+            self._lock_title = features["title"]
+            self._lock_message = features["message"]
+
+    def check_lock(self, frame):
+        """Match the title and red instruction, never the password entry area."""
+        cv = self._cv2
+        title = cv.inRange(self._crop(frame, (321, 220, 408, 250)), (145, 180, 195), (255, 255, 255))
+        if cv.matchTemplate(title, self._lock_title, cv.TM_CCOEFF_NORMED).max() < 0.72:
+            return
+        text = cv.inRange(self._crop(frame, (412, 272, 594, 301)), (0, 0, 185), (115, 115, 255))
+        if cv.matchTemplate(text, self._lock_message, cv.TM_CCOEFF_NORMED).max() >= 0.72:
+            raise SecondaryPasswordRequired("检测到二级密码锁定，脚本已停止。请先在游戏中解除二级密码锁定，再重新启动脚本。")
 
     @staticmethod
     def _crop(frame, roi: tuple[int, int, int, int]):
         height, width = frame.shape[:2]
-        if 800 <= width < 950 and 480 <= height < 570:
+        if (width, height) == (907, 509):
             # Older captures contain only the 907x509 game panel, cropped at
             # (50,88) from the full 1000x628 window.
             roi = (roi[0] - 50, roi[1] - 88, roi[2] - 50, roi[3] - 88)
-        else:
-            sx, sy = width / 1000, height / 628
-            roi = (round(roi[0] * sx), round(roi[1] * sy), round(roi[2] * sx), round(roi[3] * sy))
+        elif (width, height) == (1000, 600):
+            roi = (roi[0], roi[1] - 28, roi[2], roi[3] - 28)
+        elif (width, height) != (1000, 628):
+            raise VisionError(f"无法确认固定布局 {width}×{height}，等待恢复。")
         left, top, right, bottom = roi
         if left < 0 or top < 0 or right > width or bottom > height:
             raise VisionError(f"识别区域 {roi} 超出窗口画面 {width}x{height}")
@@ -142,6 +163,10 @@ class ScreenControls:
         ]
         if not glyphs:
             raise VisionError("无法识别剩余解救次数数字；安全停止")
+        if (any(not (2 <= w <= 8 and 9 <= h <= 11 and 10 <= area <= 50)
+                for x, y, w, h, area in glyphs)
+                or max(g[1] for g in glyphs) - min(g[1] for g in glyphs) > 1):
+            raise VisionError("剩余次数数字可能被遮挡，等待复核。")
         if len(glyphs) != 1:
             return 1  # Nonzero sentinel: multiple separate digit glyphs are not a lone zero.
         x, y, width, height, _area = glyphs[0]
@@ -152,6 +177,8 @@ class ScreenControls:
         similarity = float(self._cv2.matchTemplate(glyph, template, self._cv2.TM_CCOEFF_NORMED)[0, 0])
         if similarity >= 0.82:
             return 0
+        if similarity >= 0.60:
+            raise VisionError("剩余次数疑似为零，等待复核。")
         return 1
 
     def read_reset_dialog(self, frame) -> ResetDialogRead:
@@ -163,6 +190,7 @@ class ScreenControls:
             point_unchecked_score=self._template_score(frame, POINT_CHECK_ROI, "point_unchecked"),
             bound_checked_score=self._template_score(frame, BOUND_POINT_CHECK_ROI, "bound_checked"),
             confirm_button_score=self._template_score(frame, CONFIRM_BUTTON_ROI, "confirm_button"),
+            cost_score=self._template_score(frame, RESET_COST_ROI, "reset_cost"),
         )
 
     def _template_score(self, frame, roi, name: str) -> float:
@@ -175,6 +203,8 @@ class ScreenControls:
 
     @staticmethod
     def validate_reset_dialog(read: ResetDialogRead) -> None:
+        if read.cost_score < 0.995:
+            raise VisionError("无法独立确认重置金额为 3000，未确认扣费。")
         if read.text_template_score < 0.78:
             raise VisionError(f"重置弹窗确认文字匹配度不足（{read.text_template_score:.3f}）；不会确认重置")
         if read.point_unchecked_score < 0.82:

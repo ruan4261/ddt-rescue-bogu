@@ -186,10 +186,18 @@ def apply_move(state: GameState, clue: TargetType | int, move: Move) -> GameStat
     return GameState(state.board, state.rescued_mask | rescued, state.moves + 1)
 
 
-def available_clues(state: GameState) -> tuple[TargetType, ...]:
-    """Clue labels that currently have at least one legal selection."""
+def clue_counts(state: GameState) -> tuple[int, ...]:
+    """A prompt is drawn from frozen cells, independently of wildcard legality."""
+    counts = [0] * len(TargetType)
+    for i, target in enumerate(state.board.cells):
+        if not state.is_rescued(i):
+            counts[target] += 1
+    return tuple(counts)
 
-    return tuple(clue for clue in TargetType if legal_moves(state, clue))
+
+def available_clues(state: GameState) -> tuple[TargetType, ...]:
+    counts = clue_counts(state)
+    return tuple(clue for clue in TargetType if counts[clue])
 
 
 def sample_clue(
@@ -197,26 +205,22 @@ def sample_clue(
     rng: random.Random,
     weights: Sequence[float] | None = None,
 ) -> TargetType:
-    """Sample uniformly among actionable clues, or use configurable weights.
-
-    Weights are indexed by TargetType and are renormalized over clues that have
-    a legal move. If omitted, all actionable clue labels have equal probability.
-    """
-
-    clues = available_clues(state)
-    if not clues:
+    """Each frozen cell contributes one ticket, optionally weighted by type."""
+    counts = clue_counts(state)
+    if not any(counts):
         raise ValueError("no cells remain to rescue")
-    if weights is None:
-        return rng.choice(clues)
-    if len(weights) != len(TargetType):
+    if weights is not None and len(weights) != len(TargetType):
         raise ValueError("weights must contain seven values")
-    usable = [max(0.0, float(weights[clue])) for clue in clues]
-    total = sum(usable)
-    if total <= 0:
-        raise ValueError("available clues have zero total weight")
-    threshold = rng.random() * total
-    for clue, weight in zip(clues, usable):
-        threshold -= weight
+    return draw_clue(counts, rng.random(), weights)
+
+
+def draw_clue(counts, draw, weights=None):
+    tickets = counts if weights is None else tuple(n * max(0, w) for n, w in zip(counts, weights))
+    if not sum(tickets):
+        tickets = counts
+    threshold = draw * sum(tickets)
+    for i, n in enumerate(tickets):
+        threshold -= n
         if threshold < 0:
-            return clue
-    return clues[-1]
+            return TargetType(i)
+    raise ValueError("no frozen cell for this draw")

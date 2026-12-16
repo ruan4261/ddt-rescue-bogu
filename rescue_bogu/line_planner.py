@@ -1,4 +1,4 @@
-"""Two-step route evaluation and full-game simulation for a fixed board."""
+"""Three-step route evaluation and full-game simulation for a fixed board."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from .model import (
     legal_moves,
     move_effect,
 )
-from .planner import Planner, PlannerConfig, PlanningResult
+from .planner import Planner, PlannerConfig, PlanningResult, SearchCancelled
 from .rollout import FULL_MASK, RolloutPolicy
 
 ALL_LINE_ROUTE_WEIGHT = 0.05
@@ -52,12 +52,8 @@ def expected_line_clicks(
         return 0.0
 
     if active_clues_mask is None:
-        # Standalone count-only estimate. The board solver also knows the
-        # positions of Kings and uses the spatial tables in rollout.py.
-        active_clues_mask = 1 << int(TargetType.YELLOW_JELLY_KING)
-        for index, count in enumerate(counts):
-            if kings or count:
-                active_clues_mask |= 1 << index
+        # With no off-line cells and no spatial effects every draw advances.
+        return float(sum(counts) + kings)
 
     active = tuple(index for index in range(7) if active_clues_mask & (1 << index))
     if not active:
@@ -101,20 +97,22 @@ def expected_line_clicks(
         else:
             unavailable += 1
 
-    denominator = len(active) - unavailable
+    denominator = frozen.bit_count() - unavailable
     if denominator <= 0:
         return float("inf")
-    return (float(len(active)) + sum(successor_values)) / denominator
+    return (float(frozen.bit_count()) + sum(successor_values)) / denominator
 
 
 class FastLinePlanner:
-    """Two-ply stochastic lookahead over all legal current moves."""
+    """Expand every current move, two promising replies per hint, then all third moves."""
 
-    def __init__(self, board: Board) -> None:
+    def __init__(self, board: Board, stop_event: Event | None = None) -> None:
         self.board = board
+        self.stop_event = stop_event
         self.policy = RolloutPolicy(board)
-        self._state_value_cache: dict[int, float] = {}
-        self._response_cache: dict[tuple[int, TargetType], float] = {}
+        self._state_value_cache = {}
+        self._third_cache = {}
+        self.replies = {}
 
     def choose_move(self, state: GameState, clue: TargetType | int) -> PlanningResult:
         if state.board != self.board:
@@ -123,47 +121,51 @@ class FastLinePlanner:
         actions = legal_moves(state, clue)
         if not actions:
             raise ValueError(f"no legal move for clue {clue.name}")
-
-        dominated = self.policy.dominated_moves(FULL_MASK ^ state.rescued_mask, clue, actions)
-        ranked: list[tuple[Move, float]] = []
+        frozen = FULL_MASK ^ state.rescued_mask
         for move in actions:
+            if has_won(state.rescued_mask | move_effect(self.board, move.index, clue)):
+                return PlanningResult(move, 1.0, 0, ((move, 1.0),))
+        if self.policy.initial != frozen:
+            self.policy = RolloutPolicy(self.board, frozen)
+            self._state_value_cache.clear()
+            self._third_cache.clear()
+        self.replies.clear()
+        dominated = self.policy.dominated_moves(frozen, clue, actions)
+        ranked = []
+        for move in actions:
+            if self.stop_event is not None and self.stop_event.is_set():
+                raise SearchCancelled("求解已取消，未发送点击。")
             if move in dominated:
                 continue
-            next_mask = state.rescued_mask | move_effect(self.board, move.index, clue)
-            if has_won(next_mask):
-                score = 1.0
-            else:
-                # One click now, then average the best response over the
-                # actually actionable next clue classes.
-                clues = self.policy.active(FULL_MASK ^ next_mask)
-                remaining_estimate = sum(
-                    self._best_response_value(next_mask, next_clue)
-                    for next_clue in clues
-                ) / len(clues)
-                score = 2.0 + remaining_estimate
-            ranked.append((move, score))
-
+            remaining = frozen & ~move_effect(self.board, move.index, clue)
+            value = sum(n * self._reply(remaining, c)
+                        for c, n in self.policy.distribution(remaining))
+            ranked.append((move, 2.0 + value / remaining.bit_count()))
         ranked.sort(key=lambda pair: (pair[1], pair[0]))
         best_move, best_score = ranked[0]
         return PlanningResult(best_move, best_score, 0, tuple(ranked), dominated=tuple(sorted(dominated)))
 
-    def _best_response_value(self, rescued_mask: int, clue: TargetType) -> float:
-        key = (rescued_mask, clue)
-        cached = self._response_cache.get(key)
-        if cached is not None:
-            return cached
+    def _successors(self, frozen, clue):
+        for bit, effect, _ in self.policy.options[clue]:
+            if frozen & bit:
+                after = frozen & ~effect
+                yield self._state_value(FULL_MASK ^ after), after
 
-        state = GameState(self.board, rescued_mask)
-        best = float("inf")
-        for move in legal_moves(state, clue):
-            next_mask = rescued_mask | move_effect(self.board, move.index, clue)
-            value = 0.0 if has_won(next_mask) else self._state_value(next_mask)
-            if value < best:
-                best = value
-                if best == 0.0:
-                    break
-        self._response_cache[key] = best
-        return best
+    def _reply(self, frozen, clue):
+        choices = sorted(self._successors(frozen, clue))
+        if choices[0][0] == 0:
+            self.replies[frozen, clue] = 0
+            return 0.0
+        score, best = min((self._third_step(after), after) for _, after in choices[:2])
+        self.replies[frozen, clue] = best
+        return score
+
+    def _third_step(self, frozen):
+        if frozen not in self._third_cache:
+            total = sum(n * min(value for value, _ in self._successors(frozen, c))
+                        for c, n in self.policy.distribution(frozen))
+            self._third_cache[frozen] = 1.0 + total / frozen.bit_count()
+        return self._third_cache[frozen]
 
     def _state_value(self, rescued_mask: int) -> float:
         if has_won(rescued_mask):
@@ -173,24 +175,18 @@ class FastLinePlanner:
             return cached
 
         frozen = FULL_MASK ^ rescued_mask
-        # Without Kings, absent classes only add self-loops to the seven-clue
-        # tables. Remove their waiting time for the current active clue set.
-        active = self.policy.active(frozen)
-        scale = len(active) / len(TargetType)
         blocked = self.policy.finishing_cells(frozen)
         if blocked:
             # Count each winning clue once, even for several identical gaps.
-            wins = sum(
-                c == TargetType.YELLOW_JELLY_KING or bool(blocked & self.policy.classes[c])
-                for c in active
-            )
-            if blocked == frozen or wins == len(active):
+            wins = sum(n for c, n in self.policy.distribution(frozen)
+                       if c == TargetType.YELLOW_JELLY_KING or blocked & self.policy.classes[c])
+            if blocked == frozen or wins == frozen.bit_count():
                 return 1.0
-            wait = len(active) / wins
+            wait = frozen.bit_count() / wins
             # Combine the direct wait and viable backup routes with a soft
             # minimum. An additional route must never increase the cost.
             backup = sum(
-                (wait / (table[line & frozen] * scale)) ** 3
+                (wait / (table[line & frozen])) ** 3
                 for line, table in zip(WINNING_LINE_MASKS, self.policy.line_costs)
                 if not line & blocked
             )
@@ -198,7 +194,7 @@ class FastLinePlanner:
             self._state_value_cache[rescued_mask] = value
             return value
         line_values = sorted(
-            table[frozen & line] * scale
+            table[frozen & line]
             for line, table in zip(WINNING_LINE_MASKS, self.policy.line_costs)
         )
         # Focus on the best route to any winning line while retaining some
@@ -211,17 +207,18 @@ class FastLinePlanner:
 
 
 class HybridPlanner:
-    """Use full-game rollouts for all legal moves and line analysis for close calls."""
+    """Compare all legal moves with a configurable objective and three-ply tiebreak."""
 
-    def __init__(self, board: Board, stop_event: Event | None = None) -> None:
+    def __init__(self, board: Board, stop_event: Event | None = None, *, strategy="aggressive") -> None:
         self.board = board
-        self.line_planner = FastLinePlanner(board)
+        self.line_planner = FastLinePlanner(board, stop_event)
         self.rollout_planner = Planner(
             PlannerConfig(
                 rollouts=ROLLOUT_COUNT,
                 candidate_limit=CELL_COUNT,
                 max_depth=CELL_COUNT,
                 seed=ROLLOUT_SEED,
+                strategy=strategy,
                 refinement_budget=REFINEMENT_BUDGET,
             ),
             stop_event=stop_event,
@@ -237,4 +234,6 @@ class HybridPlanner:
             if has_won(state.rescued_mask | move_effect(self.board, move.index, clue)):
                 return PlanningResult(move, 1.0, 0, ((move, 1.0),))
         lines = self.line_planner.choose_move(state, clue)
-        return self.rollout_planner.choose_move(state, clue, route_plan=lines, deadline=deadline)
+        self.rollout_planner.policy = self.line_planner.policy
+        return self.rollout_planner.choose_move(state, clue, route_plan=lines, deadline=deadline,
+                                                replies=self.line_planner.replies)

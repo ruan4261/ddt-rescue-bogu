@@ -9,13 +9,14 @@ from pathlib import Path
 import queue
 import threading
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from . import __version__
 from .desktop import list_visible_windows
 from .play import MultiplierMismatch, run
-from .planner import SearchCancelled
+from .planner import SearchCancelled, STRATEGIES
 from .records import ReplaySettings
+from .screen_controls import SecondaryPasswordRequired
 from .target_images import load_target_images, target_labels
 
 BG = "#EDF2F8"
@@ -114,6 +115,7 @@ class ControlPanel:
         self.status = tk.StringVar(value="准备就绪")
         self.rounds = tk.StringVar(value="1")
         self.tenfold = tk.BooleanVar(value=False)
+        self.strategy = tk.StringVar(value=STRATEGIES["aggressive"])
         self.replay = ReplaySettings.load()
         self.filter = tk.StringVar(value="全部")
         self.setup_style()
@@ -191,8 +193,13 @@ class ControlPanel:
         self.ten_box = tk.Checkbutton(box, text="开启十倍解救", variable=self.tenfold,
                                       bg=PAPER, activebackground=PAPER, fg=INK, font=font(13, True))
         self.ten_box.grid(row=1, column=2, padx=4)
+        tk.Label(box, text="求解策略", font=font(12, True), fg=MUTED, bg=PAPER).grid(
+            row=0, column=3, sticky="w", padx=6)
+        self.strategy_box = ttk.Combobox(box, textvariable=self.strategy, values=list(STRATEGIES.values()),
+                                         state="readonly", width=7, font=font())
+        self.strategy_box.grid(row=1, column=3, padx=6)
         row = tk.Frame(box, bg=PAPER)
-        row.grid(row=2, column=0, columnspan=3, sticky="ew", padx=4, pady=(7, 0))
+        row.grid(row=2, column=0, columnspan=4, sticky="ew", padx=4, pady=(7, 0))
         tk.Label(row, text="目标通关局数", font=font(14, True), fg=INK, bg=PAPER).pack(side="left")
         self.spin = ttk.Spinbox(row, from_=1, to=50, width=4, justify="center",
                                 textvariable=self.rounds, font=font(15, True))
@@ -410,6 +417,7 @@ class ControlPanel:
             tab.locked = running
             tab.draw()
         self.combo.configure(state="disabled" if running else "readonly")
+        self.strategy_box.configure(state="disabled" if running else "readonly")
         self.spin.configure(state="disabled" if running else "normal")
         self.ten_box.configure(state="disabled" if running else "normal")
 
@@ -450,6 +458,8 @@ class ControlPanel:
             self.events.put(("done", "已停止"))
         except MultiplierMismatch as exc:
             self.events.put(("mismatch", str(exc)))
+        except SecondaryPasswordRequired as exc:
+            self.events.put(("locked", str(exc)))
         except Exception as exc:
             self.events.put(("error", str(exc)))
 
@@ -477,12 +487,15 @@ class ControlPanel:
                             self.metrics[key].set(f"{data}{suffix}")
                 else:
                     self.busy(False)
-                    if event in ("error", "mismatch"):
-                        self.status.set("倍率不符，已停止" if event == "mismatch" else "运行异常")
+                    if event in ("error", "mismatch", "locked"):
+                        self.status.set({"error": "运行异常", "mismatch": "倍率不符，已停止",
+                                         "locked": "二级密码锁定，已停止"}[event])
                         self.badge.configure(fg="#FFACB8")
                         self.filter.set("全部")
                         self.render()
-                        self.log(value, "提醒" if event == "mismatch" else "异常")
+                        self.log(value, "异常" if event == "error" else "提醒")
+                        if event == "locked":
+                            messagebox.showwarning("请先解除二级密码锁定", value, parent=self.root)
                     elif self.stop.is_set():
                         self.status.set("已停止")
                         self.log("已停止操作。", "提醒")

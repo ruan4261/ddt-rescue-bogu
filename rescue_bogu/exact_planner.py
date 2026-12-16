@@ -1,6 +1,6 @@
 """Exact stochastic dynamic programming for a fixed Rescue Bogu board.
 
-The clue is drawn uniformly from the currently actionable clue classes. For
+The clue is drawn uniformly from the remaining frozen cells. For
 each state, Bellman recursion evaluates every distinct reachable rescued mask;
 unlike Monte Carlo rollouts, the returned action is globally optimal for the
 modeled expected-click objective. The state space can be very large.
@@ -80,8 +80,11 @@ class ExactExpectedPlanner:
                 self.on_progress(self.states_evaluated)
 
         remaining_mask = self.full_mask ^ rescued_mask
-        actionable: list[tuple[int, list[int]]] = []
+        actionable: list[tuple[int, int, list[int]]] = []
         for clue_index, target_mask in enumerate(self.class_masks):
+            count = (remaining_mask & target_mask).bit_count()
+            if not count:
+                continue
             if clue_index == int(TargetType.YELLOW_JELLY_KING):
                 options_mask = remaining_mask
             else:
@@ -92,13 +95,13 @@ class ExactExpectedPlanner:
                     bit = options_mask & -options_mask
                     indexes.append(bit.bit_length() - 1)
                     options_mask ^= bit
-                actionable.append((clue_index, indexes))
+                actionable.append((clue_index, count, indexes))
 
         if not actionable:
             return float("inf")
 
         expected_next_values = 0.0
-        for clue_index, indexes in actionable:
+        for clue_index, count, indexes in actionable:
             # Check every immediate win before pruning at a successor cost of 1.
             successors = {rescued_mask | self.effects[clue_index][i] for i in indexes}
             if any(has_won(mask) for mask in successors):
@@ -111,9 +114,9 @@ class ExactExpectedPlanner:
                     # Every non-winning successor needs at least one more click.
                     if best == 1.0:
                         break
-            expected_next_values += best
+            expected_next_values += count * best
 
-        result = 1.0 + expected_next_values / len(actionable)
+        result = 1.0 + expected_next_values / remaining_mask.bit_count()
         self.values[rescued_mask] = result
         return result
 

@@ -18,7 +18,7 @@ import time
 from . import __version__
 from .line_planner import FAST_SEARCH_SECONDS
 from .model import TargetType, WINNING_LINES, WINNING_LINE_MASKS, legal_moves, move_effect, has_won
-from .planner import SearchCancelled
+from .planner import EARLY_DISCOUNT, STRATEGIES, SearchCancelled, early_score
 from .vision import ASSET_DIR
 
 
@@ -146,7 +146,12 @@ def analyze(state, clue, plan, planner):
     """Explain the actual search. Never run a second simulation for the log."""
     config = getattr(getattr(planner, "rollout_planner", None), "config", None)
     means, routes, costs = map(dict, (plan.candidate_estimates, plan.route_scores, plan.costs))
-    leader = min(plan.finalists, key=means.get) if plan.finalists else None
+    early = dict(plan.early_scores)
+    aggressive = config and config.strategy == "aggressive"
+    leader = None
+    if plan.finalists:
+        leader = max(plan.finalists, key=early.get) if aggressive else min(plan.finalists, key=means.get)
+    objective = "早胜分最高" if aggressive else "平均步数最低"
     policy = getattr(getattr(planner, "line_planner", None), "policy", None)
     frozen = ((1 << 49) - 1) ^ state.rescued_mask
     blocked = policy.finishing_cells(frozen) if policy else 0
@@ -160,7 +165,8 @@ def analyze(state, clue, plan, planner):
         n = len(samples)
         paired = None
         if n and leader:
-            diff = [a-b for a, b in zip(samples, costs[leader])]
+            diff = [(early_score(b) - early_score(a) if aggressive else a - b)
+                    for a, b in zip(samples, costs[leader])]
             paired = dict(n=len(diff), gap=statistics.fmean(diff),
                           error=statistics.stdev(diff)/len(diff)**.5 if len(diff)>1 else None)
         if m == plan.move:
@@ -182,24 +188,27 @@ def analyze(state, clue, plan, planner):
         rows.append(dict(cell=m.index, target=state.board.cells[m.index], status=status,
                          effect=cells(effect), advanced=advanced, live=live, wins=lines(after),
                          gaps=[(mask & ~after).bit_count() for mask in WINNING_LINE_MASKS],
-                         estimate=means.get(m), route=routes.get(m), count=n, paired=paired,
+                         early=early.get(m), estimate=means.get(m), route=routes.get(m), count=n, paired=paired,
                          first_mean=statistics.fmean(samples[:config.rollouts]) if n and config else None,
                          distribution=dict(Counter(samples)), samples=samples,
                          stddev=statistics.stdev(samples) if n>1 else None,
                          finalist=m in plan.finalists, close=m in plan.close))
-    rows.sort(key=lambda row: row["estimate"] if row["estimate"] is not None else float("inf"))
+    rows.sort(key=lambda row: -row["early"] if aggressive and row["count"] else
+              row["estimate"] if row["estimate"] is not None else float("inf"))
     chosen = next(r for r in rows if r["cell"] == plan.move.index)
     if chosen["wins"]:
         reason = "本步即可完成七连线，直接选择首个必胜落点。"
     elif not config:
         reason = "按精确求解结果选择剩余期望次数最少的落点。"
     elif not costs:
-        reason = "时间预算内未完成首批模拟，采用两步连线估值。"
+        reason = "时间预算内未完成首批模拟，采用三步连线估值。"
     elif len(plan.close) > 1:
-        reason = f"{len(plan.close)} 个落点与终选最低均值相差不超过一个配对标准误。优先多去冰，再按两步连线估值排序。"
+        reason = f"{len(plan.close)} 个落点与终选中{objective}的落点相差不超过一个配对标准误。优先多去冰，再按三步连线估值排序。"
     else:
-        reason = "终选中仅该落点满足最低均值的一个配对标准误范围。"
+        reason = f"该落点在终选中{objective}，其他落点差距均超过一个配对标准误。"
     return dict(chosen=plan.move.index, reason=reason, estimate=plan.expected_moves,
+                strategy=STRATEGIES[config.strategy] if config else "全局精确",
+                early_discount=EARLY_DISCOUNT, prompt_model="frozen_counts",
                 leader=leader.index if leader else None, candidates=rows,
                 blocked=cells(blocked), time_limited=plan.time_limited,
                 config=asdict(config) if config else None, planner=type(planner).__name__,
@@ -246,6 +255,7 @@ class Recorder:
         step = analyze(state, hint.clue, plan, planner)
         step.update(at=now(), status="待复核", number=state.moves+1, ms=round(elapsed*1000, 2),
                     before=snapshot(vision, frame, state, hint))
+        self.data["strategy"] = step["strategy"]
         self.data["steps"].append(step)
         self.save()
 
