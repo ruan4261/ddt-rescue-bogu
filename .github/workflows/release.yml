@@ -59,4 +59,6 @@ jobs:
         run: |
           $exe = "dist/解救啵咕$env:VERSION.exe"
           if (!(Test-Path -LiteralPath $exe)) { throw 'Missing executable' }
-          gh release create "v$env:VERSION" $exe --target $env:GITHUB_SHA --title "解救啵咕 v$env:VERSION" --generate-notes
+          $asset = "dist/ddt-rescue-bogu-$env:VERSION-windows-x64.exe"
+          Copy-Item -LiteralPath $exe -Destination $asset
+          gh release create "v$env:VERSION" $asset --target $env:GITHUB_SHA --title "解救啵咕 v$env:VERSION" --generate-notes
