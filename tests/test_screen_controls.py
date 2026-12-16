@@ -6,6 +6,7 @@ import numpy as np
 
 from rescue_bogu.screen_controls import ScreenControls
 from rescue_bogu.vision import VisionError
+from tests.panel_fixtures import embed, panel_frame
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -25,6 +26,41 @@ class ScreenControlTests(unittest.TestCase):
         full = read_image(FIXTURES / "reset_dialog.png")
         panel = full[88:597, 50:957].copy()
         self.assertEqual(self.controls.read_remaining_count(panel), 0)
+
+    def test_three_digit_counter_and_obscured_last_column(self):
+        # Foreground of 125 at its observed panel position, independent of COUNT_ROI.
+        rows = (
+            "..#.....###...#####",
+            "###....#...#..#....",
+            "..#....#...#..#....",
+            "..#........#..####.",
+            "..#.......#...#...#",
+            "..#.......#.......#",
+            "..#......#........#",
+            "..#.....#.....#...#",
+            "..#....#...#..#...#",
+            "#####..#####...###.",
+        )
+        frame = panel_frame()
+        mask = np.array([list(row) for row in rows]) == "#"
+        frame[332:342, 780:799][mask] = (0, 220, 255)
+        for width, height, left, top in [(1000, 628, 0, 28), (1004, 628, 2, 26),
+                                         (1920, 1080, 706, 340)]:
+            with self.subTest(size=(width, height)):
+                host = embed(frame[28:], width, height, left, top)
+                self.assertGreater(self.controls.read_remaining_count(host), 0)
+        frame[332:342, 798] = 0
+        with self.assertRaises(VisionError):
+            self.controls.read_remaining_count(frame)
+
+    def test_multi_digit_count_ending_in_zeros(self):
+        zero = read_image(FIXTURES / "reset_dialog.png")[332:342, 786:792]
+        one = read_image(FIXTURES / "remaining_count_15.png")[238:248, 733:738]
+        frame = panel_frame()
+        frame[332:342, 777:782] = one
+        for x in (783, 790, 797):
+            frame[332:342, x:x+6] = zero
+        self.assertGreater(self.controls.read_remaining_count(frame), 0)
 
     def test_reset_dialog_checks_exact_default_payment_selection(self):
         read = self.controls.read_reset_dialog(read_image(FIXTURES / "reset_dialog.png"))

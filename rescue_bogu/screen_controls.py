@@ -9,7 +9,9 @@ from .vision import PanelLocator, VisionError
 
 
 ASSET_DIR = Path(__file__).with_name("assets") / "ui"
-COUNT_ROI = (758, 324, 798, 351)
+# The number is centered. Cover the entire counter up to (but excluding) the
+# adjacent "+" button so the last stroke of a wider number stays connected.
+COUNT_ROI = (760, 326, 816, 348)
 FREE_RESET_ROI = (665, 256, 704, 280)
 RESET_TEXT_ROI = (394, 286, 612, 322)
 RESET_COST_ROI = (462, 296, 494, 315)
