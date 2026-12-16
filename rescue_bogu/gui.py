@@ -10,6 +10,7 @@ import queue
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+import webbrowser
 
 from . import __version__
 from .desktop import list_visible_windows
@@ -18,6 +19,7 @@ from .planner import SearchCancelled, STRATEGIES
 from .records import ReplaySettings
 from .screen_controls import SecondaryPasswordRequired
 from .target_images import load_target_images, target_labels
+from .updates import REPO_URL, check_update
 
 BG = "#EDF2F8"
 PAPER = "#FFFFFF"
@@ -159,7 +161,7 @@ class StrategyHelp(tk.Canvas):
 class ControlPanel:
     def __init__(self, root):
         self.root = root
-        root.title(f"解救啵咕  ·  控制台  v{__version__}")
+        root.title("解救啵咕  ·  控制台")
         root.configure(bg=BG)
         root.geometry(f"880x{min(810, max(640, root.winfo_screenheight()-100))}")
         root.minsize(660, 640)
@@ -182,6 +184,7 @@ class ControlPanel:
         self.script_controls()
         self.replay_options()
         self.summary()
+        self.status_bar()
         self.logs()
         self.refresh()
         root.after(60, self.poll)
@@ -218,7 +221,7 @@ class ControlPanel:
             ]:
                 bar.create_polygon(*pts, fill=color, tags="art")
             bar.create_text(81, 37, anchor="w", text="解救啵咕", fill="white", font=font(23, True), tags="art")
-            bar.create_text(190, 39, anchor="w", text=f"自动游玩控制台   v{__version__}", fill="#AFC8E7", font=font(13), tags="art")
+            bar.create_text(190, 39, anchor="w", text="自动游玩控制台", fill="#AFC8E7", font=font(13), tags="art")
         bar.bind("<Configure>", paint)
         self.badge = tk.Label(bar, textvariable=self.status, font=font(13, True),
                               bg="#1C4160", fg="#74EDD7", padx=14, pady=6)
@@ -391,9 +394,30 @@ class ControlPanel:
         self.view.tag_configure("body", lmargin2=130)
         for kind, color in LOG_COLORS.items():
             self.view.tag_configure(kind, foreground=color, font=font(13, True))
+
+    def status_bar(self):
+        bar = tk.Frame(self.root, bg=BG)
+        bar.pack(side="bottom", fill="x", padx=23, pady=6)
+        link = dict(bg=BG, fg=BLUE, activebackground=BG, activeforeground=NAVY,
+                    bd=0, highlightthickness=0, padx=0, pady=0, relief="flat",
+                    cursor="hand2", font=(FONT, -12, "underline"))
+        self.repo_link = tk.Button(bar, text="GitHub 仓库", command=lambda: webbrowser.open(REPO_URL), **link)
+        self.repo_link.pack(side="right")
+        self.update_label = tk.Button(bar, text="正在检查更新…", state="disabled",
+                                      disabledforeground=MUTED, **link)
+        self.update_label.configure(cursor="", font=font(12))
+        self.update_label.pack(side="right", padx=12)
+        self.version_label = tk.Label(bar, text=f"v{__version__}", bg=BG, fg=INK, font=font(12))
+        self.version_label.pack(side="right")
         self.footer = tk.StringVar()
-        tk.Label(self.root, textvariable=self.footer, bg=BG, fg=MUTED, font=font(12),
-                 anchor="w").pack(fill="x", padx=23, pady=7)
+        tk.Label(bar, textvariable=self.footer, bg=BG, fg=MUTED, font=font(12),
+                 anchor="w").pack(side="left", fill="x", expand=True)
+
+    def check_for_updates(self):
+        def worker():
+            self.events.put(("update", check_update()))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def set_records(self, folder):
         self.record_dir = folder
@@ -548,6 +572,12 @@ class ControlPanel:
                 event, value = self.events.get_nowait()
                 if event == "log":
                     self.log(value)
+                elif event == "update":
+                    self.update_label.configure(text=value.message)
+                    if value.release_url:
+                        self.update_label.configure(
+                            state="normal", cursor="hand2", font=(FONT, -12, "underline"),
+                            command=lambda url=value.release_url: webbrowser.open(url))
                 elif event == "progress":
                     for key, data in value.items():
                         if key == "record_dir":
@@ -588,7 +618,8 @@ class ControlPanel:
 
 def main():
     root = tk.Tk()
-    ControlPanel(root)
+    panel = ControlPanel(root)
+    panel.check_for_updates()
     root.mainloop()
 
 

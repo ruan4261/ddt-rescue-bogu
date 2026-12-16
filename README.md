@@ -4,7 +4,15 @@
 
 ## Windows x64 免安装版
 
-收到带版本号的 EXE 后直接双击，无需安装 Python 或复制项目文件。首次启动可能需要几秒钟。打开游戏的解救界面，选择对应窗口，先点「预览下一步」核对识别结果。自动游玩会消耗游戏次数，接手已通关的棋盘或连续游玩时重置可能消耗绑定点券。
+从 [最新 Release](https://github.com/ruan4261/ddt-rescue-bogu/releases/latest) 下载带版本号的 EXE，双击运行，无需安装 Python 或复制项目文件。首次启动可能需要几秒钟。打开游戏的解救界面，选择对应窗口，先点「预览下一步」核对识别结果。自动游玩会消耗游戏次数，接手已通关的棋盘或连续游玩时重置可能消耗绑定点券。
+
+### 检查更新
+
+启动后，底栏显示当前版本和 [GitHub 仓库](https://github.com/ruan4261/ddt-rescue-bogu) 链接。程序在后台读取公开 Tag，按主版本、次版本和补丁版本的数值比较，忽略预发布标签。发现新版可点击「有更新可用」前往对应的 Release，手动下载新版。已是最新版、网络超时或 GitHub 限流时，底栏会显示相应提示。检查失败不影响游戏功能，检查时不会上传游戏画面或复盘。
+
+### 自动发布
+
+将 `rescue_bogu/__init__.py` 中的新版本号推送至 `main` 后，[Windows Release](https://github.com/ruan4261/ddt-rescue-bogu/actions/workflows/release.yml) 工作流会运行测试、打包并自检。全部通过后自动创建 `vX.Y.Z` 标签并发布带版本号的 EXE。已有的 Release 会跳过。需要重试时，可在 Actions 中重新运行失败的任务，或选择 `main` 手动运行工作流。
 
 ### 从源码生成单文件 EXE
 

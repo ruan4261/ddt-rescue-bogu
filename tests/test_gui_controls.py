@@ -44,6 +44,30 @@ class ControlTests(unittest.TestCase):
                 self.root.update()
                 self.assertFalse(tip.winfo_ismapped())
 
+    def test_version_and_links_stay_visible_and_do_not_end_play(self):
+        from rescue_bogu import __version__
+        from rescue_bogu.updates import REPO_URL, UpdateStatus
+
+        p = self.panel
+        self.root.geometry("660x640")
+        url = REPO_URL + "/releases/tag/v2.0.0"
+        p.events.put(("update", UpdateStatus("有更新可用 · v2.0.0", url)))
+        with patch.object(p, "busy") as busy, patch.object(self.root, "after"):
+            p.poll()
+            busy.assert_not_called()
+        self.root.update()
+        self.assertEqual(p.version_label.cget("text"), "v" + __version__)
+        self.assertIn("有更新可用", p.update_label.cget("text"))
+        for widget in (p.repo_link, p.version_label, p.update_label):
+            self.assertTrue(widget.winfo_ismapped())
+            self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth())
+            self.assertGreater(widget.winfo_rooty(), p.view.winfo_rooty())
+        with patch("rescue_bogu.gui.webbrowser.open") as opened:
+            p.repo_link.invoke()
+            opened.assert_called_once_with(REPO_URL)
+            p.update_label.invoke()
+            opened.assert_called_with(url)
+
     def test_selected_strategy_reaches_preview_and_play(self):
         p = self.panel
         p.windows = {"test": SimpleNamespace(title="test", pid=123, hwnd=456)}
