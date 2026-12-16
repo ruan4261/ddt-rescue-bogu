@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
+import weakref
 
 from .model import BOARD_SIZE, Board, GameState, TargetType, move_effect
 
@@ -21,6 +22,10 @@ class VisionError(RuntimeError):
 
 class InputConflict(VisionError):
     """Foreground or pointer changed before sending any input."""
+
+
+class PanelNotFound(VisionError):
+    """The capture may be missing a browser's composited game surface."""
 
 
 @dataclass(frozen=True)
@@ -42,7 +47,7 @@ class HintRead:
 
 @dataclass(frozen=True)
 class VisionConfig:
-    """Coordinates are relative to the supplied 1000x628 game-window frame."""
+    """Base coordinates use the original screenshot. Active ones use the located panel."""
 
     reference_width: int = 1000
     reference_height: int = 628
@@ -63,26 +68,72 @@ class VisionConfig:
     reset_confirm_point: tuple[int, int] = (426, 372)
 
 
-CLIENT_CONFIG = replace(VisionConfig(), reference_height=600, first_cell_center_y=148.0,
-                        hint_box=(665, 136, 795, 258), reset_button_point=(733, 273),
-                        reset_confirm_point=(426, 344))
+class PanelLocator:
+    """Find the translation of the reference artwork in a client capture.
 
-PANEL_CROP_CONFIG = VisionConfig(
-    reference_width=907,
-    reference_height=509,
-    first_cell_center_x=70.0,
-    first_cell_center_y=82.0,
-    cell_pitch_x=61.7,
-    cell_pitch_y=61.5,
-    hint_box=(625, 75, 755, 190),
-    reset_button_point=(683, 213),
-    reset_confirm_point=(376, 284),
-)
+    The three templates are static game text from tests/fixtures/reset_dialog.png.
+    Correlation handles the dimming behind modal dialogs. All three searches
+    use the same offset grid, so no title bar or browser chrome is assumed.
+    """
+
+    ANCHORS = (("instructions", 76, 99), ("goal", 675, 144), ("prizes", 664, 461))
+    # Visible area needed by the anchors, tile searches and right-hand controls.
+    CONTENT = (76, 99, 930, 578)
+
+    def __init__(self, asset_dir=ASSET_DIR):
+        import cv2
+        import numpy as np
+        self.cv = cv2
+        self.np = np
+        with np.load(Path(asset_dir) / "ui" / "panel_anchors.npz", allow_pickle=False) as data:
+            self.templates = [(x, y, data[key]) for key, x, y in self.ANCHORS]
+        self._frame = None
+        self._offset = None
+
+    def locate(self, frame):
+        # Captures are immutable snapshots. Reuse the result only within one
+        # snapshot, never infer the next frame's origin from its dimensions.
+        if not frame.flags.writeable and self._frame is not None and self._frame() is frame:
+            return self._offset
+        cv, np = self.cv, self.np
+        h, w = frame.shape[:2]
+        left, top, right, bottom = self.CONTENT
+        nx, ny = w - (right-left) + 1, h - (bottom-top) + 1
+        if min(nx, ny) <= 0:
+            raise VisionError("游戏内容未完整显示，请展开窗口并露出棋盘和右侧按钮。")
+        gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+        hits = {}
+        for x, y, template in self.templates:
+            th, tw = template.shape
+            area = gray[y-top:y-top+ny+th-1, x-left:x-left+nx+tw-1]
+            scores = cv.matchTemplate(area, template, cv.TM_CCOEFF_NORMED)
+            # Text is pixel-aligned and has sharp correlation peaks.
+            ys, xs = np.nonzero(scores >= 0.82)
+            if len(xs) > 64:
+                raise VisionError("画面中出现大量重复图案，无法唯一定位游戏。")
+            for row, col in zip(ys, xs):
+                offset = int(col)-left, int(row)-top
+                hits[offset] = hits.get(offset, 0) + 1
+        matches = [key for key, votes in hits.items() if votes >= 2]
+        if not matches:
+            raise PanelNotFound("未定位到解救啵咕面板，请确保游戏完整可见、网页缩放为 100%。")
+        if len(matches) != 1:
+            raise VisionError("窗口中有多个解救啵咕面板，请只保留一个可见面板。")
+        self._frame = weakref.ref(frame)
+        self._offset = matches[0]
+        return self._offset
+
+    def point(self, frame, point):
+        dx, dy = self.locate(frame)
+        return point[0] + dx, point[1] + dy
 
 
 class GameVision:
     def __init__(self, config: VisionConfig | None = None, asset_dir: Path = ASSET_DIR) -> None:
         self._base_config = config or VisionConfig()
+        # An explicit calibration is for isolated offline image samples.
+        self.locator = PanelLocator(asset_dir) if config is None else None
+        self.offset = (0, 0)
         self._active_config = self._base_config
         self.asset_dir = Path(asset_dir)
         self._cv2 = None
@@ -102,13 +153,18 @@ class GameVision:
     def _activate_layout(self, frame) -> None:
         height, width = frame.shape[:2]
         self._active_config = self._base_config
-        if self._base_config == VisionConfig():
-            if (width, height) == (907, 509):
-                self._active_config = PANEL_CROP_CONFIG
-            elif (width, height) == (1000, 600):
-                self._active_config = CLIENT_CONFIG
-            elif (width, height) != (1000, 628):
-                raise VisionError(f"窗口尺寸 {width}×{height} 不符合固定游戏布局，等待恢复。")
+        if self.locator is not None:
+            dx, dy = self.offset = self.locator.locate(frame)
+            base = self._base_config
+            x1, y1, x2, y2 = base.hint_box
+            self._active_config = replace(
+                base, reference_width=width, reference_height=height,
+                first_cell_center_x=base.first_cell_center_x + dx,
+                first_cell_center_y=base.first_cell_center_y + dy,
+                hint_box=(x1+dx, y1+dy, x2+dx, y2+dy),
+                reset_button_point=self.locator.point(frame, base.reset_button_point),
+                reset_confirm_point=self.locator.point(frame, base.reset_confirm_point),
+            )
         self._frame_shape = (height, width)
 
     def _load_dependencies_and_templates(self) -> None:
@@ -162,10 +218,14 @@ class GameVision:
             return None
         return self._cv2.imdecode(encoded, self._cv2.IMREAD_COLOR)
 
-    def read_board(self, frame) -> BoardRead:
-        cv2, np = self._cv2, self._np
+    def check_frame(self, frame):
+        """Refresh the content origin and reject a paused game, including during dialogs."""
         self._activate_layout(frame)
         self._assert_no_focus_overlay(frame)
+
+    def read_board(self, frame) -> BoardRead:
+        cv2, np = self._cv2, self._np
+        self.check_frame(frame)
         height, width = frame.shape[:2]
         sx = width / self.config.reference_width
         sy = height / self.config.reference_height
@@ -200,8 +260,7 @@ class GameVision:
         return self.last_board_read
 
     def read_hint(self, frame) -> HintRead:
-        self._activate_layout(frame)
-        self._assert_no_focus_overlay(frame)
+        self.check_frame(frame)
         cv2 = self._cv2
         height, width = frame.shape[:2]
         self._frame_shape = (height, width)
@@ -237,10 +296,7 @@ class GameVision:
     def changed_cells(self, before, after, state: GameState, clue: TargetType, move) -> tuple[int, ...]:
         """Return predicted cells that now look cleared, not merely different."""
 
-        if before.shape != after.shape:
-            raise VisionError("确认去冰时画面尺寸发生变化。")
-        self._activate_layout(after)
-        self._assert_no_focus_overlay(after)
+        self.check_frame(after)
         affected = move_effect(state.board, move.index, clue) & ~state.rescued_mask
         height, width = after.shape[:2]
         sx, sy = width / self.config.reference_width, height / self.config.reference_height
@@ -276,31 +332,14 @@ class GameVision:
         """Reject the game's inactive-window shade before reading board state."""
 
         cv2 = self._cv2
-        height, width = frame.shape[:2]
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        dx, dy = self.offset
+        # The prompt is a fixed-size in-game sprite, even in a maximized browser.
+        search = frame[max(0, dy+240):dy+440, max(0, dx+340):dx+660]
         template = cv2.cvtColor(self._focus_overlay_template, cv2.COLOR_BGR2GRAY)
-        left, right = int(width * 0.22), int(width * 0.78)
-        top, bottom = int(height * 0.30), int(height * 0.78)
-        search = gray[top:bottom, left:right]
-
-        # The supplied reference window's client area is 986x582 pixels; scale
-        # each axis independently because the game can be shown in a cropped
-        # 907x509 panel. Small extra scales tolerate DPI rounding.
-        base_width = template.shape[1] * width / 986.0
-        base_height = template.shape[0] * height / 582.0
-        best_score = -1.0
-        for factor in (0.92, 1.0, 1.08):
-            target_width = max(8, round(base_width * factor))
-            target_height = max(8, round(base_height * factor))
-            if target_width > search.shape[1] or target_height > search.shape[0]:
-                continue
-            resized = cv2.resize(
-                template,
-                (target_width, target_height),
-                interpolation=cv2.INTER_AREA if factor < 1 else cv2.INTER_CUBIC,
-            )
-            result = cv2.matchTemplate(search, resized, cv2.TM_CCOEFF_NORMED)
-            best_score = max(best_score, float(result.max()))
+        if search.shape[0] < template.shape[0] or search.shape[1] < template.shape[1]:
+            return
+        gray = cv2.cvtColor(search, cv2.COLOR_BGR2GRAY)
+        best_score = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED).max()
         if best_score >= 0.72:
             raise VisionError(
                 "检测到失焦遮罩‘点击游戏画面继续操作’；窗口已尝试激活，"
@@ -415,7 +454,7 @@ class GameVision:
 
     def _normalize_hint_crop(self, image):
         cv2 = self._cv2
-        # Both the 115px panel and 122px full-window crops use one coordinate space.
+        # Older portrait samples have different heights.
         return cv2.resize(image, (130, 122), interpolation=cv2.INTER_AREA)
 
     def _hint_profile(self, image):

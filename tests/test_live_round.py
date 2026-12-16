@@ -3,7 +3,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-import numpy as np
+from tests.panel_fixtures import panel_frame
 
 from rescue_bogu.model import Board, GameState, Move
 from rescue_bogu.play import FULL_MASK, MultiplierMismatch, _prepare_round, _read_live, _reset_and_load_round, _verify_click
@@ -18,7 +18,7 @@ class LiveRoundTests(unittest.TestCase):
         self.window = Mock()
         self.args = Namespace(startup_timeout=3, verify_timeout=2, poll_interval=0.001)
         self.board = Board((0,) * 49)
-        self.frame = np.zeros((628, 1000, 3), np.uint8)
+        self.frame = panel_frame()
 
     def put(self, name):
         self.controls._crop(self.frame, BUTTONS[name])[:] = self.controls._templates[name]
@@ -91,7 +91,7 @@ class LiveRoundTests(unittest.TestCase):
                 window.capture.side_effect = ([dialog, dialog] if popup else []) + [fresh, fresh]
                 before = fresh.copy()
                 if not free:
-                    before[168:192, 615:654] = 0
+                    before[162:186, 614:653] = 0
                 args = (window, self.vision, self.controls, self.args, Mock(), None, before)
                 if free and popup:
                     with self.assertRaisesRegex(VisionError, "未确认扣费"):
@@ -100,7 +100,7 @@ class LiveRoundTests(unittest.TestCase):
                     _, state, hint = _reset_and_load_round(*args)
                     self.assertEqual(state.rescued_mask, 0)
                     self.assertTrue(hint.confident)
-                clicks = [call(683, 213)]
+                clicks = [call(682, 207)]
                 if popup and not free:
                     clicks.append(call(376, 284))
                 self.assertEqual(window.click.call_args_list, clicks)

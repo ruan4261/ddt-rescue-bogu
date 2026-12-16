@@ -3,7 +3,7 @@ from argparse import Namespace
 from unittest.mock import Mock
 
 import cv2
-import numpy as np
+from tests.panel_fixtures import panel_frame
 
 from rescue_bogu.play import _enable_ten
 from rescue_bogu.screen_controls import ScreenControls, BUTTONS
@@ -13,7 +13,7 @@ from rescue_bogu.vision import GameVision, VisionError
 class TenfoldTests(unittest.TestCase):
     def setUp(self):
         self.controls = ScreenControls()
-        self.frame = np.zeros((628, 1000, 3), dtype=np.uint8)
+        self.frame = panel_frame()
         self.put(self.frame, "ten_blue")
         self.yellow = (54, 230, 248)
         cv2.line(self.frame, (885, 440), (892, 447), self.yellow, 2)

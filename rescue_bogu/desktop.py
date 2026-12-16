@@ -7,7 +7,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 import time
 
-from .vision import InputConflict
+from .vision import InputConflict, PanelNotFound
 from .planner import SearchCancelled
 
 
@@ -172,14 +172,14 @@ def _rect_for(hwnd: int, title: str) -> WindowInfo:
     if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
         raise ctypes.WinError(ctypes.get_last_error())
     width, height = rect.right - rect.left, rect.bottom - rect.top
-    if width < 700 or height < 450:
-        raise RuntimeError(f"target window is unexpectedly small: {width}x{height}")
+    if width <= 0 or height <= 0:
+        raise RuntimeError("target window has an empty rectangle")
     pid, process_path = _process_for(hwnd)
     return WindowInfo(int(hwnd), title, pid, process_path, rect.left, rect.top, width, height)
 
 
 def list_visible_windows(process_filter: str | None = None) -> list[WindowInfo]:
-    """Enumerate visible, game-sized windows with their PID/HWND identity."""
+    """Enumerate visible windows with their PID/HWND identity."""
 
     matches: list[WindowInfo] = []
     callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, HWND, wintypes.LPARAM)
@@ -195,10 +195,6 @@ def list_visible_windows(process_filter: str | None = None) -> list[WindowInfo]:
                     info = _rect_for(hwnd, window_title)
                 except (OSError, RuntimeError):
                     return True
-                # The launcher exposes multiple 1000x628 game instances;
-                # omit desktop-sized shells and unrelated large windows.
-                if info.width > 1200 or info.height > 750:
-                    return True
                 if process_filter is None or process_filter.casefold() in info.process_path.casefold() or process_filter.casefold() in window_title.casefold():
                     matches.append(info)
         return True
@@ -209,7 +205,7 @@ def list_visible_windows(process_filter: str | None = None) -> list[WindowInfo]:
 
 
 def find_game_window(
-    title: str | None = "萨摩耶超白",
+    title: str | None = None,
     pid: int | None = None,
     hwnd: int | None = None,
 ) -> WindowInfo:
@@ -244,6 +240,8 @@ class DesktopWindow:
         self.info = info
         self.stop_event = None
         self._captured_size = None
+        self.locator = None
+        self._use_screen = False
 
     @staticmethod
     def _client_geometry(info: WindowInfo) -> tuple[int, int, int, int]:
@@ -294,13 +292,27 @@ class DesktopWindow:
         return self.refresh_rect()
 
     def capture(self):
+        info = self.activate()
+        self._captured_size = None
+        frame = self._capture_client(info)
+        frame.setflags(write=False)
+        if self.locator is not None:
+            try:
+                self.locator.locate(frame)
+            except PanelNotFound:
+                # PrintWindow may render a browser's toolbar but omit the game.
+                # Try the visible window on the next poll, never on ambiguity.
+                self._use_screen = not self._use_screen
+                raise
+        self._captured_size = frame.shape[1], frame.shape[0]
+        return frame
+
+    def _capture_client(self, info):
         try:
             import cv2
             import numpy as np
         except ImportError as exc:
             raise RuntimeError("install the image dependencies with: python -m pip install -r requirements.txt") from exc
-
-        info = self.activate()
 
         width, height = info.width, info.height
         window_dc = user32.GetWindowDC(info.hwnd)
@@ -321,12 +333,14 @@ class DesktopWindow:
             raise ctypes.WinError(ctypes.get_last_error())
         old_object = gdi32.SelectObject(memory_dc, bitmap)
         try:
-            rendered = bool(user32.PrintWindow(info.hwnd, memory_dc, PW_RENDERFULLCONTENT))
+            rendered = not self._use_screen and bool(user32.PrintWindow(info.hwnd, memory_dc, PW_RENDERFULLCONTENT))
             raw = ctypes.string_at(bits.value, width * height * 4) if rendered else b""
             if rendered:
-                sample = np.frombuffer(raw, dtype=np.uint8).reshape((-1, 4))[:, :3]
+                sample = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 4))[::8, ::8, :3]
                 rendered = float(sample.mean()) >= 8.0 and float(sample.std()) >= 3.0
             if not rendered:
+                if user32.GetForegroundWindow() != info.hwnd:
+                    raise InputConflict("窗口失焦，等待重新截图。")
                 screen_dc = user32.GetDC(None)
                 try:
                     rendered = bool(gdi32.BitBlt(memory_dc, 0, 0, width, height, screen_dc, info.left, info.top, SRCCOPY | CAPTUREBLT))
@@ -348,7 +362,6 @@ class DesktopWindow:
         right, bottom = offset_x + client_width, offset_y + client_height
         if offset_x < 0 or offset_y < 0 or right > width or bottom > height:
             raise RuntimeError("the selected window client area falls outside the captured frame")
-        self._captured_size = client_width, client_height
         return bgr[offset_y:bottom, offset_x:right].copy()
 
     def _check_pointer(self, info, point):

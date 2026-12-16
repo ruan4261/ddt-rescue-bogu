@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from .vision import VisionError
+from .vision import PanelLocator, VisionError
 
 
 ASSET_DIR = Path(__file__).with_name("assets") / "ui"
@@ -44,12 +44,13 @@ class ResetDialogRead:
 class ScreenControls:
     """Read small text areas and validate reset controls before clicking."""
 
-    def __init__(self) -> None:
+    def __init__(self, locator: PanelLocator | None = None) -> None:
         try:
             import cv2
             import numpy as np
         except ImportError as exc:
             raise RuntimeError("缺少图像识别依赖；请运行 python -m pip install -r requirements.txt") from exc
+        self.locator = locator or PanelLocator()
         self._cv2 = cv2
         self._np = np
         self._templates = {}
@@ -76,18 +77,10 @@ class ScreenControls:
         if cv.matchTemplate(text, self._lock_message, cv.TM_CCOEFF_NORMED).max() >= 0.72:
             raise SecondaryPasswordRequired("检测到二级密码锁定，脚本已停止。请先在游戏中解除二级密码锁定，再重新启动脚本。")
 
-    @staticmethod
-    def _crop(frame, roi: tuple[int, int, int, int]):
+    def _crop(self, frame, roi: tuple[int, int, int, int]):
         height, width = frame.shape[:2]
-        if (width, height) == (907, 509):
-            # Older captures contain only the 907x509 game panel, cropped at
-            # (50,88) from the full 1000x628 window.
-            roi = (roi[0] - 50, roi[1] - 88, roi[2] - 50, roi[3] - 88)
-        elif (width, height) == (1000, 600):
-            roi = (roi[0], roi[1] - 28, roi[2], roi[3] - 28)
-        elif (width, height) != (1000, 628):
-            raise VisionError(f"无法确认固定布局 {width}×{height}，等待恢复。")
-        left, top, right, bottom = roi
+        dx, dy = self.locator.locate(frame)
+        left, top, right, bottom = roi[0]+dx, roi[1]+dy, roi[2]+dx, roi[3]+dy
         if left < 0 or top < 0 or right > width or bottom > height:
             raise VisionError(f"识别区域 {roi} 超出窗口画面 {width}x{height}")
         crop = frame[top:bottom, left:right]

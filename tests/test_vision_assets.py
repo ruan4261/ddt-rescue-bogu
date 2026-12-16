@@ -42,7 +42,7 @@ class VisionAssetTests(unittest.TestCase):
         # exercises read_hint's normal ROI and inactive-overlay checks.
         frame = np.random.default_rng(7).integers(80, 180, size=(628, 1000, 3), dtype=np.uint8)
         frame[164:286, 665:795] = sample
-        hint = GameVision().read_hint(frame)
+        hint = GameVision(VisionConfig()).read_hint(frame)
 
         self.assertEqual(hint.clue, TargetType.PINK_RABBIT_EARS)
         self.assertTrue(hint.confident)
@@ -56,7 +56,7 @@ class VisionAssetTests(unittest.TestCase):
 
         frame = np.random.default_rng(8).integers(80, 180, size=(628, 1000, 3), dtype=np.uint8)
         frame[164:286, 665:795] = sample
-        hint = GameVision().read_hint(frame)
+        hint = GameVision(VisionConfig()).read_hint(frame)
 
         self.assertEqual(hint.clue, TargetType.YELLOW_JELLY_KING)
         self.assertTrue(hint.confident)
@@ -70,7 +70,7 @@ class VisionAssetTests(unittest.TestCase):
 
         frame = np.random.default_rng(9).integers(80, 180, size=(628, 1000, 3), dtype=np.uint8)
         frame[164:286, 665:795] = sample
-        hint = GameVision().read_hint(frame)
+        hint = GameVision(VisionConfig()).read_hint(frame)
 
         self.assertEqual(hint.clue, TargetType.BLUE_HELMET_RED_STRIPE)
         self.assertTrue(hint.confident)
@@ -84,7 +84,7 @@ class VisionAssetTests(unittest.TestCase):
 
         frame = np.random.default_rng(10).integers(80, 180, size=(628, 1000, 3), dtype=np.uint8)
         frame[164:286, 665:795] = sample
-        hint = GameVision().read_hint(frame)
+        hint = GameVision(VisionConfig()).read_hint(frame)
 
         self.assertEqual(hint.clue, TargetType.ORANGE_CAP_BLUE_FACE)
         self.assertTrue(hint.confident)
@@ -98,14 +98,14 @@ class VisionAssetTests(unittest.TestCase):
 
         frame = np.random.default_rng(11).integers(80, 180, size=(628, 1000, 3), dtype=np.uint8)
         frame[164:286, 665:795] = sample
-        hint = GameVision().read_hint(frame)
+        hint = GameVision(VisionConfig()).read_hint(frame)
 
         self.assertEqual(hint.clue, TargetType.SHARK_FIN_GRAY_FACE)
         self.assertTrue(hint.confident)
         self.assertGreater(hint.margin, 0.08)
 
     def test_free_badge_does_not_affect_any_portrait(self):
-        vision = GameVision()
+        vision = GameVision(VisionConfig())
         frame = np.zeros((628, 1000, 3), dtype=np.uint8)
         badge = vision._read_image(ASSETS / "hints" / "shark_fin_gray_face_002.png")[88:, :48]
         for target in TargetType:
@@ -124,7 +124,7 @@ class VisionAssetTests(unittest.TestCase):
                     self.assertEqual(free.scores, plain.scores)
 
     def test_compressed_skull_and_worker_with_free_badge(self):
-        vision = GameVision()
+        vision = GameVision(VisionConfig())
         frame = np.zeros((628, 1000, 3), dtype=np.uint8)
         skull = vision._read_image(ASSETS / "hints" / "shark_fin_gray_face_002.png")
         worker = vision._read_image(ASSETS / "hints" / "orange_cap_blue_face_002.png")
@@ -141,7 +141,7 @@ class VisionAssetTests(unittest.TestCase):
 
     def test_badge_alone_cannot_trigger_a_move(self):
         frame = np.zeros((628, 1000, 3), dtype=np.uint8)
-        vision = GameVision()
+        vision = GameVision(VisionConfig())
         skull = vision._read_image(ASSETS / "hints" / "shark_fin_gray_face_002.png")
         frame[252:286, 665:713] = skull[88:, :48]
         self.assertFalse(vision.read_hint(frame).confident)
@@ -201,8 +201,8 @@ class VisionAssetTests(unittest.TestCase):
         self.assertEqual(board.rescued_mask, 0)
         self.assertEqual(hint.clue, TargetType.PINK_RABBIT_EARS)
         self.assertGreater(hint.confidence, 0.9)
-        self.assertEqual(vision.click_point(Move(0, 0)), (70, 82))
-        self.assertEqual(vision.scaled_point(vision.config.reset_button_point), (683, 213))
+        self.assertEqual(vision.click_point(Move(0, 0)), (71, 82))
+        self.assertEqual(vision.scaled_point(vision.config.reset_button_point), (682, 207))
 
 
 if __name__ == "__main__":

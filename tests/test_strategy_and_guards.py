@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
 
-import numpy as np
+from tests.panel_fixtures import panel_frame
 
 from rescue_bogu.exact_planner import ExactExpectedPlanner
 from rescue_bogu.line_planner import HybridPlanner
@@ -84,7 +84,7 @@ class GuardTests(unittest.TestCase):
         self.controls = ScreenControls()
         self.args = Namespace(startup_timeout=3, poll_interval=.001)
         self.window = Mock()
-        self.frame = np.zeros((628, 1000, 3), np.uint8)
+        self.frame = panel_frame()
         self.lock = self.frame.copy()
         self.lock[224:246, 325:404] = self.controls._lock_title[:, :, None]
         self.lock[276:297, 416:590, 2] = self.controls._lock_message

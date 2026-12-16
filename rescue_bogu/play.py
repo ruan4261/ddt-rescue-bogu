@@ -184,7 +184,7 @@ def _read_live(window, vision, args, stop_event, settle=0.0, confirmed=0, *,
                         key = key, multiplier, controls.read_remaining_count(frame)
                     else:
                         key = key, multiplier, controls.matches(frame, "claim"), controls.matches(frame, "ten_blue")
-                key = key, frame.shape
+            key = key, vision.offset
             if key == previous and time.monotonic() - started >= settle:
                 _check_stop(stop_event)
                 return frame, state, hint
@@ -200,7 +200,7 @@ def _read_live(window, vision, args, stop_event, settle=0.0, confirmed=0, *,
 def _wait_for_full_rescue(window, vision, timeout: float, poll_interval: float, stop_event):
     deadline = time.monotonic() + timeout
     stable = 0
-    latest = None
+    previous = None
     while time.monotonic() < deadline:
         _check_stop(stop_event)
         try:
@@ -211,10 +211,10 @@ def _wait_for_full_rescue(window, vision, timeout: float, poll_interval: float, 
             time.sleep(poll_interval)
             continue
         if read.rescued_mask == FULL_MASK:
-            stable += 1
-            latest = (frame, read)
+            stable = stable + 1 if previous == vision.offset else 1
+            previous = vision.offset
             if stable >= 2:
-                return latest
+                return frame, read
         else:
             stable = 0
         time.sleep(poll_interval)
@@ -222,6 +222,7 @@ def _wait_for_full_rescue(window, vision, timeout: float, poll_interval: float, 
 
 
 def _reset_and_load_round(window, vision, controls, args, log, stop_event, completed_frame):
+    vision.check_frame(completed_frame)
     free = controls.has_free_reset(completed_frame)
     _check_stop(stop_event)
     reset_x, reset_y = vision.scaled_point(vision.config.reset_button_point)
@@ -233,6 +234,7 @@ def _reset_and_load_round(window, vision, controls, args, log, stop_event, compl
     deadline = time.monotonic() + timeout
     paid_confirmed = False
     dialog_frames = 0
+    dialog_offset = None
     detail = ""
     stable = 0
     latest = None
@@ -240,8 +242,7 @@ def _reset_and_load_round(window, vision, controls, args, log, stop_event, compl
         _check_stop(stop_event)
         try:
             frame = _capture(window, controls)
-            if frame.shape != completed_frame.shape:
-                raise VisionError("重置期间窗口尺寸变化。")
+            vision.check_frame(frame)
         except VisionError as exc:
             detail = str(exc)
             stable = dialog_frames = 0
@@ -258,7 +259,8 @@ def _reset_and_load_round(window, vision, controls, args, log, stop_event, compl
                     raise VisionError("识别到免费标识后出现付费弹窗，已停止，未确认扣费。")
                 try:
                     controls.validate_reset_dialog(dialog)
-                    dialog_frames += 1
+                    dialog_frames = dialog_frames + 1 if dialog_offset == vision.offset else 1
+                    dialog_offset = vision.offset
                     if dialog_frames >= 2:
                         _check_stop(stop_event)
                         window.click(*vision.scaled_point(vision.config.reset_confirm_point))
@@ -279,7 +281,7 @@ def _reset_and_load_round(window, vision, controls, args, log, stop_event, compl
             multiplier = controls.read_multiplier(frame)
             if not hint.confident or multiplier is None:
                 raise VisionError("新棋盘的提示或倍率不明确。")
-            key = read.board, hint.clue, count, multiplier, controls.matches(frame, "ten_blue")
+            key = vision.offset, read.board, hint.clue, count, multiplier, controls.matches(frame, "ten_blue")
         except VisionError as exc:
             detail = str(exc)
             stable = 0
@@ -296,28 +298,31 @@ def _reset_and_load_round(window, vision, controls, args, log, stop_event, compl
     raise VisionError(f"重置后未稳定识别到新一轮的全冰封棋盘、提示和可用次数，未重复点击。{detail}")
 
 
-def _button_click(window, vision, point, stop_event):
-    if vision.config.reference_height == 600:
-        point = point[0], point[1] - 28
-    elif vision.config.reference_width == 907:
-        point = point[0] - 50, point[1] - 88
+def _button_click(window, vision, frame, point, stop_event):
+    vision.check_frame(frame)
     _check_stop(stop_event)
-    window.click(*vision.scaled_point(point))
+    window.click(*vision.locator.point(frame, point))
 
 
 def _enable_ten(window, vision, controls, args, frame, log, stop_event):
     if not (controls.read_multiplier(frame) == 1 and controls.matches(frame, "ten_blue")):
         raise VisionError("未确认当前为一倍且十倍按钮可用，已停止，请检查游戏倍率。")
-    _button_click(window, vision, (718, 441), stop_event)
+    _button_click(window, vision, frame, (718, 441), stop_event)
+    previous = None
     deadline = time.monotonic() + args.startup_timeout
     stable = 0
     while time.monotonic() < deadline:
         _check_stop(stop_event)
         try:
             dialog = _capture(window, controls)
-            stable = stable + 1 if dialog.shape == frame.shape and controls.ten_dialog(dialog) else 0
+            vision.check_frame(dialog)
+            if controls.ten_dialog(dialog):
+                stable = stable + 1 if previous == vision.offset else 1
+                previous = vision.offset
+            else:
+                stable = 0
             if stable >= 2:
-                _button_click(window, vision, (340, 431), stop_event)
+                _button_click(window, vision, dialog, (340, 431), stop_event)
                 log("已连续核实十倍解救费用 27000 绑定点券并确认。")
                 break
         except VisionError:
@@ -331,8 +336,13 @@ def _enable_ten(window, vision, controls, args, frame, log, stop_event):
         _check_stop(stop_event)
         try:
             after = _capture(window, controls)
+            vision.check_frame(after)
             insufficient = controls.matches(after, "insufficient", 0.78)
-            stable = stable + 1 if controls.read_multiplier(after) == 10 else 0
+            if controls.read_multiplier(after) == 10:
+                stable = stable + 1 if previous == vision.offset else 1
+                previous = vision.offset
+            else:
+                stable = 0
         except VisionError:
             stable = 0
             time.sleep(args.poll_interval)
@@ -387,7 +397,7 @@ def _prepare_round(window, vision, controls, args, log, stop_event, update, numb
                                  number, args.rounds, multiplier, ten)
                 started = True
             if number == 1 and not claimed and controls.matches(frame, "claim"):
-                _button_click(window, vision, (869, 384), stop_event)
+                _button_click(window, vision, frame, (869, 384), stop_event)
                 claimed = True
                 log("已尝试领取每日活跃奖励 5 次。")
                 continue
@@ -409,6 +419,7 @@ def _prepare_round(window, vision, controls, args, log, stop_event, update, numb
 
 def _verify_click(window, vision, before, state, clue, move, args, stop_event):
     expected = move_effect(state.board, move.index, clue) & ~state.rescued_mask
+    previous = None
     deadline = time.monotonic() + args.verify_timeout
     stable = 0
     while time.monotonic() < deadline:
@@ -419,7 +430,11 @@ def _verify_click(window, vision, before, state, clue, move, args, stop_event):
         except VisionError:
             stable = 0
             continue
-        stable = stable + 1 if sum(1 << i for i in changed) == expected else 0
+        if sum(1 << i for i in changed) == expected:
+            stable = stable + 1 if previous == vision.offset else 1
+            previous = vision.offset
+        else:
+            stable = 0
         if stable >= 2:
             return changed
     raise VisionError(f"({move.row+1}, {move.col+1}) 未连续确认去冰，已停止，避免重复点击。")
@@ -447,9 +462,10 @@ def _run(args, log, stop_event, on_state, on_progress, record):
     window = DesktopWindow(info)
     window.stop_event = stop_event
     vision = GameVision()
+    window.locator = vision.locator
     target_labels = getattr(args, "target_labels", None)
     describe_target = lambda target: _describe_target(target, target_labels)
-    controls = ScreenControls() if args.play else None
+    controls = ScreenControls(vision.locator) if args.play else None
     rounds = max(1, int(args.rounds)) if args.play else 1
     ten = args.play and getattr(args, "tenfold", False)
     completed = 0
@@ -464,6 +480,7 @@ def _run(args, log, stop_event, on_state, on_progress, record):
         if on_progress:
             on_progress(values)
 
+    last_offset = None
     for number in range(1, rounds + 1):
         planner = None
         moves = 0
@@ -484,6 +501,10 @@ def _run(args, log, stop_event, on_state, on_progress, record):
             frame, current, hint = _read_live(
                 window, vision, args, stop_event, confirmed=confirmed, controls=controls, factor=factor
             )
+            if vision.offset != last_offset:
+                last_offset = vision.offset
+                x0, y0 = vision.click_point(Move(0, 0))
+                log(f"已定位游戏面板，棋盘左上格中心为窗口坐标 ({x0}, {y0})。")
             state = GameState(current.board, current.rescued_mask, moves)
             if on_state:
                 on_state(state)

@@ -506,7 +506,8 @@ class ControlPanel:
         except (OSError, ValueError) as exc:
             self.log(str(exc), "异常")
             return
-        args = Namespace(window_title=w.title, window_pid=w.pid, window_handle=w.hwnd,
+        # Browser titles may change while the selected tab is loading.
+        args = Namespace(window_title=None, window_pid=w.pid, window_handle=w.hwnd,
                          play=play, rounds=n, tenfold=play and self.tenfold.get(),
                          strategy=self.strategy.get(),
                          target_labels=labels, exact_planner=False, replay_settings=self.replay,
