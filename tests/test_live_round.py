@@ -1,12 +1,12 @@
 import unittest
 from argparse import Namespace
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 
 from rescue_bogu.model import Board, GameState, Move
-from rescue_bogu.play import FULL_MASK, _prepare_round, _read_live, _verify_click
+from rescue_bogu.play import FULL_MASK, _prepare_round, _read_live, _reset_and_load_round, _verify_click
 from rescue_bogu.screen_controls import BUTTONS, ScreenControls
 from rescue_bogu.vision import GameVision, VisionError
 
@@ -54,6 +54,39 @@ class LiveRoundTests(unittest.TestCase):
              patch("rescue_bogu.play._enable_ten", actions.enable):
             self.assertEqual(self.prepare(FULL_MASK), 10)
         self.assertEqual([item[0] for item in actions.mock_calls], ["reset", "enable"])
+
+    def test_reset_paths_with_real_panel_and_dialog(self):
+        fixtures = Path(__file__).parent / "fixtures"
+        fresh = self.vision._read_image(fixtures / "remaining_count_15.png")
+        dialog = self.vision._read_image(fixtures / "reset_dialog.png")[88:597, 50:957]
+        self.vision.read_board(fresh)
+        self.assertTrue(self.controls.has_free_reset(fresh))
+        self.assertFalse(self.controls.has_free_reset(dialog))
+        for free, popup in [(True, False), (False, True), (False, False), (True, True)]:
+            with self.subTest(free=free, popup=popup):
+                window = Mock()
+                window.capture.side_effect = ([dialog] if popup else []) + [fresh, fresh]
+                before = fresh.copy()
+                if not free:
+                    before[168:192, 615:654] = 0
+                args = (window, self.vision, self.controls, self.args, Mock(), None, before)
+                if free and popup:
+                    with self.assertRaisesRegex(VisionError, "未确认扣费"):
+                        _reset_and_load_round(*args)
+                else:
+                    _, state, hint = _reset_and_load_round(*args)
+                    self.assertEqual(state.rescued_mask, 0)
+                    self.assertTrue(hint.confident)
+                clicks = [call(683, 213)]
+                if popup and not free:
+                    clicks.append(call(376, 284))
+                self.assertEqual(window.click.call_args_list, clicks)
+
+    def test_free_tag_on_full_window(self):
+        for name, expected in (("shark_fin_gray_face_002", True), ("shark_fin_gray_face_001", False)):
+            path = self.vision.asset_dir / "hints" / (name + ".png")
+            self.frame[164:286, 665:795] = self.vision._read_image(path)
+            self.assertEqual(self.controls.has_free_reset(self.frame), expected)
 
     def test_transient_ice_is_rechecked_before_planning(self):
         vision = Mock()

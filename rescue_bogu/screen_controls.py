@@ -10,6 +10,7 @@ from .vision import VisionError
 
 ASSET_DIR = Path(__file__).with_name("assets") / "ui"
 COUNT_ROI = (758, 324, 798, 351)
+FREE_RESET_ROI = (665, 256, 704, 280)
 RESET_TEXT_ROI = (394, 286, 612, 322)
 POINT_CHECK_ROI = (421, 323, 444, 348)
 BOUND_POINT_CHECK_ROI = (521, 323, 545, 348)
@@ -80,6 +81,14 @@ class ScreenControls:
             if b < 175 or b - r < 35:
                 return False
         return self._template_score(frame, roi, name) >= threshold
+
+    def has_free_reset(self, frame) -> bool:
+        # The green tag overlaps the lower left of the hint portrait. Restrict
+        # detection to this area to exclude the green daily reward stamp.
+        cv = self._cv2
+        patch = self._crop(frame, FREE_RESET_ROI)
+        green = cv.inRange(cv.cvtColor(patch, cv.COLOR_BGR2HSV), (32, 80, 90), (85, 255, 255))
+        return cv.countNonZero(green) / green.size >= 0.35
 
     def ten_dialog(self, frame):
         return (self.matches(frame, "ten_cost", 0.995)

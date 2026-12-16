@@ -198,40 +198,39 @@ def _wait_for_full_rescue(window, vision, timeout: float, poll_interval: float, 
     raise VisionError("已形成胜利连线，但没有在时限内确认49格都已去冰；为避免误重置，已停止。")
 
 
-def _reset_and_load_round(window, vision, controls, args, log, stop_event):
+def _reset_and_load_round(window, vision, controls, args, log, stop_event, completed_frame):
+    free = controls.has_free_reset(completed_frame)
     _check_stop(stop_event)
     reset_x, reset_y = vision.scaled_point(vision.config.reset_button_point)
     window.click(reset_x, reset_y)
-    log("已确认棋盘49格全部去冰；点击“重置区域”，等待费用确认框。")
+    log("已识别免费标识，点击重置区域，等待新棋盘。" if free else
+        "已点击重置区域，等待费用确认框或新棋盘。")
 
-    deadline = time.monotonic() + max(8.0, args.startup_timeout)
-    dialog = None
-    while time.monotonic() < deadline:
-        _check_stop(stop_event)
-        frame = window.capture()
-        try:
-            dialog = controls.read_reset_dialog(frame)
-            break
-        except VisionError:
-            time.sleep(args.poll_interval)
-    if dialog is None:
-        raise VisionError("点击重置区域后未确认3000点券弹窗；没有点击弹窗中的按钮。")
-
-    controls.validate_reset_dialog(dialog)
-    log(
-        "已核对重置弹窗：3000点券；“点券”未勾选、 “绑定点券”已勾选，复选框保持原样。"
-    )
-    confirm_x, confirm_y = vision.scaled_point(vision.config.reset_confirm_point)
-    _check_stop(stop_event)
-    window.click(confirm_x, confirm_y)
-    log("已按默认绑定点券选项确认重置。")
-
-    deadline = time.monotonic() + max(10.0, args.startup_timeout * 2)
+    timeout = max(10.0, args.startup_timeout * 2)
+    deadline = time.monotonic() + timeout
+    paid_confirmed = False
     stable = 0
     latest = None
     while time.monotonic() < deadline:
         _check_stop(stop_event)
         frame = window.capture()
+        if not paid_confirmed:
+            try:
+                dialog = controls.read_reset_dialog(frame)
+            except VisionError:
+                pass  # A direct reset may already have loaded the next board.
+            else:
+                if free:
+                    raise VisionError("识别到免费标识后出现付费弹窗，已停止，未确认扣费。")
+                controls.validate_reset_dialog(dialog)
+                _check_stop(stop_event)
+                window.click(*vision.scaled_point(vision.config.reset_confirm_point))
+                paid_confirmed = True
+                log("已核对并确认重置费用 3000 绑定点券，未更改复选框。")
+                deadline = time.monotonic() + timeout
+                stable = 0
+                time.sleep(args.poll_interval)
+                continue
         try:
             read = vision.read_board(frame)
         except VisionError:
@@ -256,12 +255,17 @@ def _reset_and_load_round(window, vision, controls, args, log, stop_event):
             stable = 0
             time.sleep(args.poll_interval)
             continue
-        stable = stable + 1 if latest and latest[1].board == read.board else 1
+        if not hint.confident:
+            stable = 0
+            time.sleep(args.poll_interval)
+            continue
+        stable = stable + 1 if latest and latest[1].board == read.board and latest[2].clue == hint.clue else 1
         latest = (frame, GameState(read.board), hint)
         if stable >= 2:
+            log("重置成功，已确认新棋盘。" if paid_confirmed else "免费重置成功，已确认新棋盘。")
             return latest
         time.sleep(args.poll_interval)
-    raise VisionError("已确认重置，但未稳定识别到新一轮的全冰封棋盘和可用次数。")
+    raise VisionError("重置后未稳定识别到新一轮的全冰封棋盘、提示和可用次数，未重复点击。")
 
 
 def _button_click(window, vision, point, stop_event):
@@ -312,7 +316,7 @@ def _prepare_round(window, vision, controls, args, log, stop_event, update, numb
         update(status="重置区域")
         if number == 1:
             log("接手时已全部通关，旧局不计入目标，先重置区域。")
-        frame, initial, initial_hint = _reset_and_load_round(window, vision, controls, args, log, stop_event)
+        frame, initial, initial_hint = _reset_and_load_round(window, vision, controls, args, log, stop_event, frame)
     vision.round_board = initial.board
     if record:
         record.start(initial, vision, frame, initial_hint, getattr(args, "target_labels", None),
