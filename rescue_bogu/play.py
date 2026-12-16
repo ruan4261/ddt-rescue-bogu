@@ -354,9 +354,9 @@ def _check_midgame_multiplier(multiplier, ten):
     if multiplier not in (1, 10):
         raise VisionError("无法确认当前解救倍数，已停止。请检查游戏画面。")
     if ten and multiplier == 1:
-        raise MultiplierMismatch("本局已进行，当前为 1 倍。请取消勾选“开启十倍解救”，完成本局后再开启。")
+        raise MultiplierMismatch("本局已进行，当前为 1 倍。请将“十倍解救”切换为“关闭”，完成本局后再开启。")
     if not ten and multiplier == 10:
-        raise MultiplierMismatch("本局已开启 10 倍解救，每步消耗 10 次。请勾选“开启十倍解救”再接管，或手动完成本局。")
+        raise MultiplierMismatch("本局已开启 10 倍解救，每步消耗 10 次。请将“十倍解救”切换为“开启 ×10”再接管，或手动完成本局。")
 
 
 def _prepare_round(window, vision, controls, args, log, stop_event, update, number, ten, record=None):

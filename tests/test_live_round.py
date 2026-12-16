@@ -40,7 +40,7 @@ class LiveRoundTests(unittest.TestCase):
 
     def test_midgame_mismatch_stops_before_claim_in_either_direction(self):
         self.put("claim")
-        for actual, ten, warning in [(1, True, "取消勾选"), (10, False, "请勾选")]:
+        for actual, ten, warning in [(1, True, "关闭"), (10, False, "开启 ×10")]:
             self.put(f"multiplier_{actual}")
             with self.assertRaisesRegex(MultiplierMismatch, warning):
                 self.prepare(16, ten)

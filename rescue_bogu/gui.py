@@ -27,6 +27,10 @@ BLUE = "#185EE3"
 NAVY = "#102644"
 LINE = "#E0E8F2"
 FONT = "Microsoft YaHei UI"
+STRATEGY_HELP = (
+    "默认开启激进算法。强烈建议在十倍解救时使用该算法"
+    "（每次开启十倍解救会获赠100次免费步数，并可继承到后续任意对局）。"
+)
 LOG_COLORS = {
     "系统": MUTED, "识别": "#627A92", "建议": BLUE, "解救": "#007D6A",
     "通关": "#007D6A", "分析": "#7252BE", "提醒": "#AD5D00", "异常": "#C32E4C",
@@ -62,10 +66,11 @@ def rounded(c, x, y, w, h, radius, color):
 
 class Button(tk.Canvas):
     def __init__(self, parent, label, command, width=92, height=36,
-                 colors=("#EAF1FF", "#DCE8FF", BLUE)):
+                 colors=("#EAF1FF", "#DCE8FF", BLUE), *, size=13):
         super().__init__(parent, width=width, height=height, bd=0, highlightthickness=0,
                          bg=PAPER, takefocus=True)
         self.command, self.label, self.colors = command, label, colors
+        self.size = size
         self.enabled = True
         self.locked = False
         self.hover = False
@@ -95,7 +100,60 @@ class Button(tk.Canvas):
         if self.tk.call("focus") == str(self):
             rounded(self, 0, 0, w, h, 10, "#70B1FE")
         rounded(self, 2, 2, w-4, h-4, 8, hover if self.hover and interactive else base)
-        self.create_text(w/2, h/2, text=self.label, font=font(13, True), fill=fg)
+        self.create_text(w/2, h/2, text=self.label, font=font(self.size, True), fill=fg)
+
+
+class ChoiceBar(tk.Frame):
+    """Keep both choices visible, including the selection while a task runs."""
+
+    def __init__(self, parent, variable, choices):
+        super().__init__(parent, bg=PAPER)
+        self.variable = variable
+        self.buttons = {}
+        for col, (value, label) in enumerate(choices.items()):
+            self.columnconfigure(col, weight=1, uniform="choices")
+            button = Button(self, label, lambda v=value: variable.set(v), 76, 44, size=16)
+            button.grid(row=0, column=col, sticky="ew")
+            self.buttons[value] = button
+        variable.trace_add("write", self.refresh)
+        self.refresh()
+
+    def refresh(self, *_):
+        for value, button in self.buttons.items():
+            if value == self.variable.get():
+                button.colors = (BLUE, "#134DC2", PAPER)
+            else:
+                button.colors = ("#EDF2F8", "#DCE8FF", MUTED)
+            button.draw()
+
+    def lock(self, locked):
+        for button in self.buttons.values():
+            button.locked = locked
+            button.draw()
+
+
+class StrategyHelp(tk.Canvas):
+    def __init__(self, parent):
+        super().__init__(parent, width=24, height=24, bg=PAPER, bd=0,
+                         highlightthickness=0, cursor="question_arrow", takefocus=True)
+        self.circle = self.create_oval(2, 2, 22, 22, fill="#EAF1FF", outline=BLUE)
+        self.create_text(12, 12, text="?", fill=BLUE, font=font(15, True))
+        self.tip = tk.Label(self.winfo_toplevel(), text=STRATEGY_HELP, wraplength=340,
+                            font=font(14), justify="left", padx=15, pady=11, bg=NAVY, fg=PAPER)
+        for event in ("<Enter>", "<FocusIn>"):
+            self.bind(event, self.show)
+        for event in ("<Leave>", "<FocusOut>", "<Escape>", "<Unmap>"):
+            self.bind(event, self.hide)
+
+    def show(self, event=None):
+        # Keep the hint in the console so it never activates another window.
+        self.itemconfigure(self.circle, fill="#CFE3FF")
+        self.tip.place(in_=self, x=48, y=-6, anchor="se")
+        self.tip.lift()
+
+    def hide(self, event=None):
+        self.itemconfigure(self.circle, fill="#EAF1FF")
+        self.tip.place_forget()
 
 
 class ControlPanel:
@@ -103,8 +161,8 @@ class ControlPanel:
         self.root = root
         root.title(f"解救啵咕  ·  控制台  v{__version__}")
         root.configure(bg=BG)
-        root.geometry(f"880x{min(760, max(610, root.winfo_screenheight()-100))}")
-        root.minsize(660, 610)
+        root.geometry(f"880x{min(810, max(640, root.winfo_screenheight()-100))}")
+        root.minsize(660, 640)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.events = queue.Queue()
         self.running = False
@@ -115,12 +173,13 @@ class ControlPanel:
         self.status = tk.StringVar(value="准备就绪")
         self.rounds = tk.StringVar(value="1")
         self.tenfold = tk.BooleanVar(value=False)
-        self.strategy = tk.StringVar(value=STRATEGIES["aggressive"])
+        self.strategy = tk.StringVar(value="aggressive")
         self.replay = ReplaySettings.load()
         self.filter = tk.StringVar(value="全部")
         self.setup_style()
         self.header()
         self.settings()
+        self.script_controls()
         self.replay_options()
         self.summary()
         self.logs()
@@ -168,7 +227,7 @@ class ControlPanel:
     def card(self, height=0):
         expand = not height
         canvas = tk.Canvas(self.root, bg=BG, highlightthickness=0, height=height)
-        canvas.pack(fill="both" if expand else "x", expand=expand, padx=18, pady=(13, 0))
+        canvas.pack(fill="both" if expand else "x", expand=expand, padx=18, pady=(10, 0))
         panel = tk.Frame(canvas, bg=PAPER)
         item = canvas.create_window(12, 10, window=panel, anchor="nw")
         def layout(e):
@@ -181,38 +240,50 @@ class ControlPanel:
         return panel
 
     def settings(self):
-        box = self.card(137)
-        box.columnconfigure(0, weight=1)
-        tk.Label(box, text="游戏窗口", font=font(12, True), fg=MUTED, bg=PAPER).grid(
-            row=0, column=0, sticky="w", padx=6)
-        self.combo = ttk.Combobox(box, state="readonly", font=font(), width=25)
-        self.combo.grid(row=1, column=0, sticky="ew", padx=6, pady=4)
+        box = self.card(156)
+        window = tk.Frame(box, bg=PAPER)
+        window.pack(fill="x", padx=5)
+        tk.Label(window, text="游戏窗口", font=font(15, True), fg=INK, bg=PAPER).pack(
+            side="left", padx=(0, 14))
+        self.reload = Button(window, "刷新", self.refresh, 80, 38, size=14)
+        self.reload.pack(side="right", padx=(8, 0))
+        self.combo = ttk.Combobox(window, state="readonly", font=font(14), width=1)
+        self.combo.pack(side="left", fill="x", expand=True)
         self.combo.bind("<<ComboboxSelected>>", lambda e: self.reset_metrics())
-        self.reload = Button(box, "刷新", self.refresh, 68)
-        self.reload.grid(row=1, column=1, padx=(0, 16))
-        self.ten_box = tk.Checkbutton(box, text="开启十倍解救", variable=self.tenfold,
-                                      bg=PAPER, activebackground=PAPER, fg=INK, font=font(13, True))
-        self.ten_box.grid(row=1, column=2, padx=4)
-        tk.Label(box, text="求解策略", font=font(12, True), fg=MUTED, bg=PAPER).grid(
-            row=0, column=3, sticky="w", padx=6)
-        self.strategy_box = ttk.Combobox(box, textvariable=self.strategy, values=list(STRATEGIES.values()),
-                                         state="readonly", width=7, font=font())
-        self.strategy_box.grid(row=1, column=3, padx=6)
-        row = tk.Frame(box, bg=PAPER)
-        row.grid(row=2, column=0, columnspan=4, sticky="ew", padx=4, pady=(7, 0))
-        tk.Label(row, text="目标通关局数", font=font(14, True), fg=INK, bg=PAPER).pack(side="left")
-        self.spin = ttk.Spinbox(row, from_=1, to=50, width=4, justify="center",
-                                textvariable=self.rounds, font=font(15, True))
-        self.spin.pack(side="left", padx=(8, 18))
-        self.preview = Button(row, "预览下一步", lambda: self.launch(False), 124, 41)
-        self.preview.pack(side="left")
-        self.play = Button(row, "▶   自动游玩", lambda: self.launch(True), 144, 41,
-                           (BLUE, "#134DC2", PAPER))
-        self.play.pack(side="left", padx=6)
-        self.cancel = Button(row, "■   停止", self.request_stop, 94, 41,
-                             ("#FFE8ED", "#FFD3DC", "#BD284A"))
-        self.cancel.pack(side="right")
+        tk.Frame(box, height=1, bg=LINE).pack(fill="x", padx=6, pady=10)
+
+        options = tk.Frame(box, bg=PAPER)
+        options.pack(fill="x")
+        for col, (title, weight) in enumerate((("目标通关局数", 2), ("十倍解救", 3), ("求解策略", 3))):
+            options.columnconfigure(col, weight=weight, uniform="options")
+            heading = tk.Frame(options, bg=PAPER, height=24)
+            heading.grid(row=0, column=col, pady=(0, 5))
+            tk.Label(heading, text=title, font=font(16, True), fg=INK, bg=PAPER,
+                     padx=0, pady=0, bd=0).pack(side="left")
+            if col == 2:
+                self.strategy_help = StrategyHelp(heading)
+                self.strategy_help.pack(side="left", padx=(5, 0))
+        self.spin = ttk.Spinbox(options, from_=1, to=50, width=4, justify="center",
+                                textvariable=self.rounds, font=font(18, True))
+        self.spin.grid(row=1, column=0, sticky="ew", padx=10)
+        self.ten_box = ChoiceBar(options, self.tenfold, {False: "关闭", True: "开启 ×10"})
+        self.ten_box.grid(row=1, column=1, sticky="ew", padx=6)
+        self.strategy_box = ChoiceBar(options, self.strategy, STRATEGIES)
+        self.strategy_box.grid(row=1, column=2, sticky="ew", padx=6)
+
+    def script_controls(self):
+        box = self.card(68)
+        tk.Label(box, text="脚本控制", font=font(15, True), fg=INK, bg=PAPER).grid(
+            row=0, column=0, padx=(5, 12))
+        self.preview = Button(box, "预览下一步", lambda: self.launch(False), 110, 48, size=16)
+        self.play = Button(box, "▶   自动游玩", lambda: self.launch(True), 132, 48,
+                           (BLUE, "#134DC2", PAPER), size=16)
+        self.cancel = Button(box, "■   停止", self.request_stop, 90, 48,
+                             ("#FFE8ED", "#FFD3DC", "#BD284A"), size=16)
         self.cancel.enabled = False
+        for col, button in enumerate((self.preview, self.play, self.cancel), 1):
+            box.columnconfigure(col, weight=1, uniform="actions")
+            button.grid(row=0, column=col, sticky="ew", padx=4)
 
     def replay_options(self):
         box = self.card(70)
@@ -417,9 +488,9 @@ class ControlPanel:
             tab.locked = running
             tab.draw()
         self.combo.configure(state="disabled" if running else "readonly")
-        self.strategy_box.configure(state="disabled" if running else "readonly")
+        self.strategy_box.lock(running)
         self.spin.configure(state="disabled" if running else "normal")
-        self.ten_box.configure(state="disabled" if running else "normal")
+        self.ten_box.lock(running)
 
     def launch(self, play):
         if self.running:
@@ -437,6 +508,7 @@ class ControlPanel:
             return
         args = Namespace(window_title=w.title, window_pid=w.pid, window_handle=w.hwnd,
                          play=play, rounds=n, tenfold=play and self.tenfold.get(),
+                         strategy=self.strategy.get(),
                          target_labels=labels, exact_planner=False, replay_settings=self.replay,
                          poll_interval=0.25, verify_timeout=2.5, startup_timeout=5.0)
         self.stop = threading.Event()
