@@ -17,7 +17,7 @@ class SearchOptionsTests(TestCase):
     clue = TargetType.CURLY_HAIR
 
     def test_hybrid_probability_matches_exhaustive_two_draws(self):
-        planner = HybridPlanner(self.board, algorithm="hybrid", discount=.935)
+        planner = HybridPlanner(self.board, algorithm="hybrid", strategy="aggressive", discount=.935)
         result = planner.choose_move(self.state, self.clue)
         policy = planner.line_planner.policy
 
@@ -56,7 +56,7 @@ class SearchOptionsTests(TestCase):
     def test_discount_changes_ranking_without_global_state(self):
         samples = {Move(0, 0): [6, 16], Move(0, 1): [10, 10]}
         for discount, expected in ((.88, 0), (.95, 1), (.88, 0)):
-            scores = Planner(PlannerConfig(discount=discount))._scores(samples)
+            scores = Planner(PlannerConfig(strategy="aggressive", discount=discount))._scores(samples)
             self.assertEqual(max(scores, key=lambda m: sum(scores[m])).col, expected)
         for bad in (0, 1, math.nan, math.inf):
             with self.assertRaises(ValueError):
@@ -82,7 +82,49 @@ class SearchOptionsTests(TestCase):
             self.assertEqual(plan.depth_limited, limited)
             self.assertEqual({dict(plan.candidate_samples)[m] for m in plan.finalists}, {plan.simulations})
             if limited:
-                self.assertEqual(plan.costs, HybridPlanner(self.board).choose_move(self.state, self.clue).costs)
+                self.assertEqual(plan.costs, HybridPlanner(self.board, adaptive=False).choose_move(self.state, self.clue).costs)
+
+    def test_fifth_pass_only_when_still_close_and_never_mixes_incomplete_samples(self):
+        for scenario in ("clear", "tie", "timeout"):
+            planner = HybridPlanner(self.board)
+            config = planner.rollout_planner.config
+            self.assertEqual((config.algorithm, config.strategy, config.adaptive), ("hybrid", "conservative", True))
+            depths = []
+
+            def simulate(policy, frozen, effects, samples, tapes, transitions, *args):
+                depth = max(k[0] for k in transitions if len(k) == 3)
+                depths.append(depth)
+                for i, costs in enumerate(samples.values()):
+                    if depth == 5 and scenario == "timeout":
+                        costs.append(25)
+                        return False
+                    n = 9 if depth == 3 else 5 + (i if scenario == "clear" else 0) if depth == 4 else 7
+                    costs.extend([n] * len(tapes))
+                return True
+
+            with patch.object(planner.rollout_planner, "_simulate", side_effect=simulate), \
+                    patch("rescue_bogu.line_planner.FAST_SEARCH_SECONDS", 30):
+                result = planner.choose_move(self.state, self.clue)
+            self.assertEqual(5 in depths, scenario != "clear")
+            self.assertEqual(result.depth, 5 if scenario == "tie" else 4)
+            self.assertEqual(result.depth_limited, scenario == "timeout")
+            self.assertEqual(result.expected_moves, 7 if scenario == "tie" else 5)
+            self.assertEqual({len(v) for m, v in result.costs}, {result.simulations})
+            self.assertEqual(analyze(self.state, self.clue, result, planner)["depth"], result.depth)
+
+    def test_fifth_step_policy_used_by_simulations(self):
+        state = GameState(self.board)
+        planner = HybridPlanner(self.board)
+        policy = planner.line_planner.policy
+        effects = {Move(0, 0): 1}
+        samples = {Move(0, 0): []}
+        transitions = {(2, FULL_MASK ^ 1, 0): FULL_MASK ^ 3,
+                       (3, FULL_MASK ^ 3, 0): FULL_MASK ^ 7,
+                       (4, FULL_MASK ^ 7, 0): FULL_MASK ^ 15,
+                       (5, FULL_MASK ^ 15, 0): 0}
+        planner.rollout_planner._simulate(policy, FULL_MASK, effects, samples,
+                                          [[0.] * 6], transitions, {}, math.inf)
+        self.assertEqual(samples[Move(0, 0)], [5])
 
     def test_immediate_win_bypasses_extra_work(self):
         state = GameState(self.board, 63)

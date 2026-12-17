@@ -41,8 +41,9 @@ class ControlTests(unittest.TestCase):
                 self.assertGreaterEqual(tip.winfo_x(), 0)
                 self.assertLessEqual(tip.winfo_x() + tip.winfo_width(), self.root.winfo_width())
                 self.assertLess(tip.winfo_rooty() + tip.winfo_height(), help_icon.winfo_rooty())
-                self.assertEqual(tip.cget("text"), "默认开启激进算法。强烈建议在十倍解救时使用该算法"
-                                 "（每次开启十倍解救会获赠100次免费步数，并可继承到后续任意对局）。")
+                self.assertIn("默认偏保守", tip.cget("text"))
+                self.assertLess(p.badge.winfo_rootx() + p.badge.winfo_width(),
+                                p.theme_buttons["system"].winfo_rootx())
                 help_icon.event_generate("<Leave>")
                 self.root.update()
                 self.assertFalse(tip.winfo_ismapped())
@@ -94,8 +95,8 @@ class ControlTests(unittest.TestCase):
         self.addCleanup(p.busy, False)
         p.windows = {"test": SimpleNamespace(title="test", pid=123, hwnd=456)}
         p.combo.set("test")
-        p.algorithm_box.buttons["hybrid"].invoke()
-        p.adaptive_box.invoke()
+        p.strategy_box.buttons["aggressive"].invoke()
+        self.assertTrue(p.adaptive.get())
         with patch("rescue_bogu.gui.threading.Thread") as thread:
             for bad in ("", "0.499", "1", "nan", "abc"):
                 p.discount.set(bad)
@@ -116,8 +117,9 @@ class ControlTests(unittest.TestCase):
         p.strategy.set("conservative")
         self.assertTrue(p.coefficient.instate(["disabled"]))
         p.reset_algorithm.invoke()
-        self.assertEqual((p.algorithm.get(), p.discount.get(), p.adaptive.get()), ("fast", "0.88", False))
-        self.assertFalse(p.coefficient.instate(["disabled"]))
+        self.assertEqual((p.algorithm.get(), p.discount.get(), p.adaptive.get()), ("hybrid", "0.88", True))
+        self.assertEqual(p.strategy.get(), "conservative")
+        self.assertTrue(p.coefficient.instate(["disabled"]))
 
     def test_selected_strategy_reaches_preview_and_play(self):
         p = self.panel
@@ -125,7 +127,8 @@ class ControlTests(unittest.TestCase):
         p.combo.set("test")
         p.rounds.set("3")
         self.assertFalse(p.tenfold.get())
-        self.assertEqual(p.strategy.get(), "aggressive")
+        self.assertEqual(p.strategy.get(), "conservative")
+        self.addCleanup(p.reset_search)
         p.ten_box.buttons[True].invoke()
         p.strategy_box.buttons["conservative"].invoke()
         for play in (False, True):
@@ -147,3 +150,34 @@ class ControlTests(unittest.TestCase):
         p.strategy_box.buttons["aggressive"].invoke()
         self.assertFalse(p.tenfold.get())
         self.assertEqual(p.strategy.get(), "aggressive")
+
+    def test_theme_changes_preserve_running_state_and_follow_windows(self):
+        from rescue_bogu import appearance
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+
+        p = self.panel
+        original = p.theme.get()
+        history = list(p.history)
+        with TemporaryDirectory() as tmp, patch.object(appearance, "preferences_path",
+                return_value=Path(tmp) / "replay.json"), patch.object(appearance, "system_theme") as system:
+            self.assertEqual(appearance.load_mode(), "system")
+            system.return_value = "light"
+            try:
+                p.busy(True)
+                p.theme_buttons["dark"].invoke()
+                self.root.update()
+                self.assertEqual(appearance.load_mode(), "dark")
+                self.assertEqual(p.view.cget("bg"), appearance.DARK["paper"])
+                self.assertTrue(p.algorithm_box.buttons["fast"].locked)
+                self.assertEqual(history, list(p.history))
+                p.theme_buttons["system"].invoke()
+                self.assertEqual(p.applied_theme, "light")
+                system.return_value = "dark"
+                with patch.object(self.root, "after"):
+                    p.follow_system()
+                self.assertEqual(p.applied_theme, "dark")
+                self.assertEqual(appearance.load_mode(), "system")
+            finally:
+                p.busy(False)
+                p.theme.set(original)

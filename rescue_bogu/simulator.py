@@ -7,7 +7,7 @@ import random
 import statistics
 
 from .model import Board, GameState, TargetType, apply_move, has_won, sample_clue
-from .planner import Planner, PlannerConfig, STRATEGIES
+from .planner import DEFAULT_STRATEGY, Planner, PlannerConfig, STRATEGIES
 
 
 @dataclass(frozen=True)
@@ -77,7 +77,7 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--rollouts", type=int, default=24)
     parser.add_argument("--candidate-limit", type=int, default=12)
-    parser.add_argument("--strategy", choices=tuple(STRATEGIES), default="aggressive")
+    parser.add_argument("--strategy", choices=tuple(STRATEGIES), default=DEFAULT_STRATEGY)
     args = parser.parse_args()
     config = PlannerConfig(
         rollouts=args.rollouts,

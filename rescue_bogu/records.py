@@ -18,7 +18,7 @@ import time
 from . import __version__
 from .line_planner import FAST_SEARCH_SECONDS
 from .model import TargetType, WINNING_LINES, WINNING_LINE_MASKS, legal_moves, move_effect, has_won
-from .planner import ALGORITHMS, EARLY_DISCOUNT, STRATEGIES, SearchCancelled, early_score
+from .planner import ALGORITHMS, EARLY_DISCOUNT, FIFTH_STEP_SECONDS, STRATEGIES, SearchCancelled, early_score
 from .vision import ASSET_DIR
 
 
@@ -214,11 +214,13 @@ def analyze(state, clue, plan, planner):
                 strategy=STRATEGIES[config.strategy] if config else "全局精确",
                 algorithm=ALGORITHMS[config.algorithm] if config else "全局精确",
                 deepened=plan.deepened, depth_limited=plan.depth_limited,
+                depth=plan.depth, depth_summary=plan.depth_summary,
                 early_discount=discount, prompt_model="frozen_counts",
                 leader=leader.index if leader else None, candidates=rows,
                 blocked=cells(blocked), time_limited=plan.time_limited,
                 config=asdict(config) if config else None, planner=type(planner).__name__,
-                budget_s=FAST_SEARCH_SECONDS if config else None)
+                budget_s=(FAST_SEARCH_SECONDS + FIFTH_STEP_SECONDS if plan.depth == 5 or
+                          (plan.deepened and plan.depth_limited) else FAST_SEARCH_SECONDS) if config else None)
 
 
 class Recorder:

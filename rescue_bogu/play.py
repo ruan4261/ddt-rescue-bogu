@@ -13,7 +13,8 @@ from .model import (
     BOARD_SIZE, CELL_COUNT, WINNING_LINE_MASKS, GameState, Move, TargetType,
     apply_move, has_won, legal_moves, move_effect,
 )
-from .planner import ALGORITHMS, EARLY_DISCOUNT, PlannerConfig, PlanningResult, SearchCancelled, STRATEGIES
+from .planner import (ALGORITHMS, DEFAULT_ALGORITHM, DEFAULT_STRATEGY, EARLY_DISCOUNT,
+                      PlannerConfig, PlanningResult, SearchCancelled, STRATEGIES)
 from .records import Recorder, cells, lines, now, snapshot
 from .screen_controls import ScreenControls
 from .vision import GameVision, InputConflict, VisionError
@@ -38,10 +39,10 @@ def _new_planner(board, args, stop_event, log):
             stop_event=stop_event,
             on_progress=lambda count: log(f"全局精确求解：已计算 {count:,} 个局面。"),
         )
-    return HybridPlanner(board, stop_event=stop_event, strategy=getattr(args, "strategy", "aggressive"),
-                         algorithm=getattr(args, "algorithm", "fast"),
+    return HybridPlanner(board, stop_event=stop_event, strategy=getattr(args, "strategy", DEFAULT_STRATEGY),
+                         algorithm=getattr(args, "algorithm", DEFAULT_ALGORITHM),
                          discount=getattr(args, "discount", EARLY_DISCOUNT),
-                         adaptive=getattr(args, "adaptive", False))
+                         adaptive=getattr(args, "adaptive", True))
 
 
 def _plan_summary(state: GameState, clue: TargetType, plan: PlanningResult) -> str:
@@ -54,10 +55,8 @@ def _plan_summary(state: GameState, clue: TargetType, plan: PlanningResult) -> s
     if not plan.simulations:
         return f"{effect}，含本步的期望解救次数为 {plan.expected_moves:.3f}。"
     timing = "已到时间预算，按完整批次计算。" if plan.time_limited else ""
-    if plan.deepened:
-        timing += "候选接近，已加深到第 4 步。"
-    elif plan.depth_limited:
-        timing += "加深未完成，沿用原搜索。"
+    if plan.deepened or plan.depth_limited:
+        timing += f"候选接近，{plan.depth_summary}。"
     if plan.short_wins:
         timing += f"选中后两步内最优通关率 {dict(plan.short_wins)[plan.move]:.2%}。"
     return (
@@ -480,12 +479,12 @@ def _run(args, log, stop_event, on_state, on_progress, record):
     completed = 0
     goal = rounds * (10 if ten else 1)
     if not getattr(args, "exact_planner", False):
-        strategy = getattr(args, "strategy", "aggressive")
-        algorithm = ALGORITHMS[getattr(args, "algorithm", "fast")]
+        strategy = getattr(args, "strategy", DEFAULT_STRATEGY)
+        algorithm = ALGORITHMS[getattr(args, "algorithm", DEFAULT_ALGORITHM)]
         discount = getattr(args, "discount", EARLY_DISCOUNT)
         description = f"早胜系数 {discount:g}" if strategy == "aggressive" else "优先降低平均步数"
-        adaptive = "开" if getattr(args, "adaptive", False) else "关"
-        log(f"求解算法 · {algorithm}，{STRATEGIES[strategy]}，{description}，自适应加深{adaptive}。")
+        adaptive = "开" if getattr(args, "adaptive", True) else "关"
+        log(f"求解算法 · {algorithm}，{STRATEGIES[strategy]}，{description}，智能加深{adaptive}。")
     log(f"已连接 {info.title}   ·   PID {info.pid}   ·   {info.width} × {info.height}")
 
     def update(**values):
@@ -625,11 +624,11 @@ def main() -> int:
     parser.add_argument("--pid", type=int, default=None, help="目标Windows进程PID")
     parser.add_argument("--hwnd", type=lambda value: int(value, 0), default=None, help="目标窗口句柄")
     parser.add_argument("--rounds", type=int, default=1, help="自动通关局数")
-    parser.add_argument("--planner", choices=(*ALGORITHMS, "exact"), default="fast",
+    parser.add_argument("--planner", choices=(*ALGORITHMS, "exact"), default=DEFAULT_ALGORITHM,
                         help="fast 经典前瞻，rollout 快速模拟，hybrid 精算混合，exact 全局精确")
     parser.add_argument("--discount", type=float, default=EARLY_DISCOUNT, help="早胜系数 0.5 至 0.999")
-    parser.add_argument("--adaptive", action="store_true", help="首轮接近时加深搜索")
-    parser.add_argument("--strategy", choices=tuple(STRATEGIES), default="aggressive", help="快速模式策略，aggressive 偏激进，conservative 偏保守")
+    parser.add_argument("--adaptive", action=argparse.BooleanOptionalAction, default=True, help="候选接近时智能加深，最多五步")
+    parser.add_argument("--strategy", choices=tuple(STRATEGIES), default=DEFAULT_STRATEGY, help="快速模式策略，aggressive 偏激进，conservative 偏保守")
     parser.add_argument("--play", action="store_true", help="发送真实点击；默认仅预览")
     parser.add_argument("--poll-interval", type=float, default=0.25, help="点击后检查间隔秒数")
     parser.add_argument("--verify-timeout", type=float, default=3.0, help="等待目标去冰的最长时间")

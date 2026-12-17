@@ -25,6 +25,9 @@ from .rollout import FULL_MASK, KING, RolloutPolicy
 STRATEGIES = {"aggressive": "偏激进", "conservative": "偏保守"}
 ALGORITHMS = {"fast": "经典前瞻", "rollout": "快速模拟", "hybrid": "精算混合"}
 EARLY_DISCOUNT = 0.88
+DEFAULT_ALGORITHM = "hybrid"
+DEFAULT_STRATEGY = "conservative"
+FIFTH_STEP_SECONDS = 1.4
 Transition = tuple[int, int] | tuple[int, int, int]
 
 
@@ -47,10 +50,10 @@ class PlannerConfig:
     seed: int = 1
     clue_weights: tuple[float, ...] | None = None
     refinement_budget: int = 0
-    strategy: str = "aggressive"
-    algorithm: str = "fast"
+    strategy: str = DEFAULT_STRATEGY
+    algorithm: str = DEFAULT_ALGORITHM
     discount: float = EARLY_DISCOUNT
-    adaptive: bool = False
+    adaptive: bool = True
 
     def __post_init__(self) -> None:
         if self.algorithm not in ALGORITHMS:
@@ -86,9 +89,19 @@ class PlanningResult:
     early_scores: tuple[tuple[Move, float], ...] = ()
     costs: tuple[tuple[Move, tuple[int, ...]], ...] = field(default=(), repr=False, compare=False)
     short_wins: tuple[tuple[Move, float], ...] = ()
-    deepened: bool = False
+    depth: int = 0  # Last completed adaptive pass, zero if using the initial policy.
     depth_limited: bool = False
     screening_means: tuple[tuple[Move, float], ...] = ()
+
+    @property
+    def deepened(self):
+        return self.depth > 0
+
+    @property
+    def depth_summary(self):
+        if self.depth_limited:
+            return "第五步未完成，保留四步结果" if self.depth else "第四步未完成，沿用原搜索"
+        return f"已加深到第 {self.depth} 步" if self.depth else "未触发加深"
 
 
 def _competitive(samples: dict[Move, list[float]], errors: float) -> list[Move]:
@@ -148,7 +161,7 @@ class Planner:
         route_plan: PlanningResult | None = None,
         deadline: float = math.inf,
         replies: dict[Transition, int] | None = None,
-        deepen: Callable[[list[int], float], dict[Transition, int] | None] | None = None,
+        deepen: Callable[[list[int], float, int], dict[Transition, int] | None] | None = None,
     ) -> PlanningResult:
         clue = TargetType(clue)
         forbidden = forbidden_moves or set()
@@ -198,7 +211,8 @@ class Planner:
                            route_scores=route_plan.candidate_estimates)
         finalists = samples
         screening_means = tuple((m, sum(costs) / len(costs)) for m, costs in samples.items())
-        deepened = depth_limited = False
+        depth = 0
+        depth_limited = False
         if finished and self.config.refinement_budget and len(candidates) > 1:
             scores = self._scores(samples)
             keep = set(_competitive(scores, errors=2.5))
@@ -213,22 +227,35 @@ class Planner:
             batches = min(15, self.config.refinement_budget // (len(finalists) * len(tapes)))
             if len(finalists) > 1 and batches:
                 extra = self._tapes(rng, batches * len(tapes))
-                if deepen and len(_competitive(scores, errors=1.5)) > 1:
-                    # Compare identical depths on identical tapes. Keep the original
-                    # batch intact if the deeper policy cannot be built in time.
+                def replay_at_depth(target, draws, limit):
+                    # Publish a new policy only after every finalist finishes
+                    # the same draws. Partial evaluations cannot affect ranking.
                     starts = [frozen ^ effects[m] for m in finalists]
-                    deeper = deepen(starts, deadline)
-                    if deeper is not None:
-                        fresh = {m: [] for m in finalists}
-                        updated = dict(replies or {})
-                        updated.update(deeper)
-                        if self._simulate(policy, frozen, effects, fresh, tapes, updated, distributions, deadline):
-                            finalists = fresh
-                            samples.update(fresh)
-                            transitions = updated
-                            deepened = True
-                    depth_limited = not deepened
+                    deeper = deepen(starts, limit, target)
+                    if deeper is None:
+                        return None
+                    fresh = {m: [] for m in finalists}
+                    updated = dict(replies or {})
+                    updated.update(deeper)
+                    if not self._simulate(policy, frozen, effects, fresh, draws, updated, distributions, limit):
+                        return None
+                    finalists.update(fresh)
+                    samples.update(fresh)
+                    return updated
+
+                if deepen and len(_competitive(scores, errors=1.5)) > 1:
+                    updated = replay_at_depth(4, tapes, deadline)
+                    if updated is None:
+                        depth_limited = True
+                    else:
+                        transitions = updated
+                        depth = 4
                 finished = self._simulate(policy, frozen, effects, finalists, extra, transitions, distributions, deadline)
+                if depth == 4 and finished and len(_competitive(self._scores(finalists), errors=1.5)) > 1:
+                    if replay_at_depth(5, tapes + extra, deadline + FIFTH_STEP_SECONDS) is None:
+                        depth_limited = True
+                    else:
+                        depth = 5
 
         means = {m: sum(costs) / len(costs) for m, costs in samples.items()}
         scores = self._scores(samples)
@@ -251,7 +278,7 @@ class Planner:
             dominated=tuple(sorted(dominated)),
             route_scores=route_plan.candidate_estimates if route_plan else (),
             finalists=tuple(finalists), close=tuple(close),
-            deepened=deepened, depth_limited=depth_limited,
+            depth=depth, depth_limited=depth_limited,
             screening_means=screening_means,
             early_scores=tuple(early.items()),
             costs=tuple((m, tuple(costs)) for m, costs in samples.items()),
@@ -296,7 +323,7 @@ class Planner:
                     hint = bisect_right(cumulative, draw * cumulative[-1])
                     # A cross can reach the same mask at different depths.
                     key = (mask, hint)
-                    if step <= 4 and (step, mask, hint) in transitions:
+                    if step <= 5 and (step, mask, hint) in transitions:
                         key = (step, mask, hint)
                     after = transitions.get(key)
                     if after is None:

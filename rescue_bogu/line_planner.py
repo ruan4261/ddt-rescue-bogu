@@ -18,7 +18,8 @@ from .model import (
     legal_moves,
     move_effect,
 )
-from .planner import EARLY_DISCOUNT, Planner, PlannerConfig, PlanningResult, SearchCancelled
+from .planner import (DEFAULT_ALGORITHM, DEFAULT_STRATEGY, EARLY_DISCOUNT, Planner,
+                      PlannerConfig, PlanningResult, SearchCancelled)
 from .rollout import FULL_MASK, KING, RolloutPolicy
 
 ALL_LINE_ROUTE_WEIGHT = 0.05
@@ -264,19 +265,42 @@ class ContinuationSearch:
         if self.lines.stop_event is not None and self.lines.stop_event.is_set():
             raise SearchCancelled("加深求解已取消，未发送点击。")
 
-    def _fourth_value(self, frozen, replies):
-        # Exact draw weights, with a line estimate beyond the fourth click.
+    def _future_value(self, frozen, step, depth, replies, values, cutoff):
+        # The terminal heuristic estimates clicks after the final action.
+        # Moving back one turn discounts once or charges one more click.
+        aggressive = self.config.strategy == "aggressive"
         result = 0.0
         for hint, count in self.policy.distribution(frozen):
-            cost, after = min(self.lines._successors(frozen, hint))
-            replies[4, frozen, hint] = after if cost else 0
-            utility = self.config.discount ** cost if self.config.strategy == "aggressive" else -cost
+            self._check_stop()
+            if perf_counter() >= cutoff:
+                return None
+            choices = self.lines._successors(frozen, hint)
+            if step == depth:
+                cost, after = min(choices)
+                utility = self.config.discount ** cost if aggressive else -cost
+            else:
+                options = sorted(choices)[:2]
+                cost, after = options[0]
+                utility = 1.0 if aggressive else 0.0
+                if cost:
+                    for _, mask in options:
+                        key = (step + 1, mask)
+                        if key not in values:
+                            value = self._future_value(mask, step + 1, depth, replies, values, cutoff)
+                            if value is None:
+                                return None
+                            values[key] = value
+                    after = max(options, key=lambda pair: values[step + 1, pair[1]])[1]
+                    future = values[step + 1, after]
+                    utility = self.config.discount * future if aggressive else future - 1
+            replies[step, frozen, hint] = after if cost else 0
             result += count * utility
         return result / frozen.bit_count()
 
-    def deepen(self, starts, deadline):
-        # Leave half of the remaining budget for paired full-game simulations.
-        cutoff = (perf_counter() + deadline) / 2
+    def deepen(self, starts, deadline, depth):
+        # Reserve time for the paired replay even on the optional fifth pass.
+        now = perf_counter()
+        cutoff = now + (deadline - now) * (0.5 if depth == 4 else 0.75)
         replies = {}
         values = {}
         for frozen in starts:
@@ -300,17 +324,20 @@ class ContinuationSearch:
                     # Investigate two promising third moves under every fourth
                     # clue. No future clue is known when choosing the third move.
                     for _, mask in choices[:2]:
-                        if mask not in values:
-                            values[mask] = self._fourth_value(mask, replies)
-                    replies[key] = max(choices[:2], key=lambda pair: values[pair[1]])[1]
+                        if (4, mask) not in values:
+                            value = self._future_value(mask, 4, depth, replies, values, cutoff)
+                            if value is None:
+                                return None
+                            values[4, mask] = value
+                    replies[key] = max(choices[:2], key=lambda pair: values[4, pair[1]])[1]
         return replies or None
 
 
 class HybridPlanner:
     """Compare all legal moves with a configurable objective and three-ply tiebreak."""
 
-    def __init__(self, board: Board, stop_event: Event | None = None, *, strategy="aggressive",
-                 algorithm="fast", discount=EARLY_DISCOUNT, adaptive=False) -> None:
+    def __init__(self, board: Board, stop_event: Event | None = None, *, strategy=DEFAULT_STRATEGY,
+                 algorithm=DEFAULT_ALGORITHM, discount=EARLY_DISCOUNT, adaptive=True) -> None:
         self.board = board
         self.line_planner = FastLinePlanner(board, stop_event)
         self.rollout_planner = Planner(

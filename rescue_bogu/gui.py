@@ -5,6 +5,7 @@ from argparse import Namespace
 from collections import deque
 from datetime import datetime
 import os
+import math
 from pathlib import Path
 import queue
 import threading
@@ -15,23 +16,19 @@ import webbrowser
 from . import __version__
 from .desktop import list_visible_windows
 from .play import MultiplierMismatch, run
-from .planner import ALGORITHMS, EARLY_DISCOUNT, PlannerConfig, SearchCancelled, STRATEGIES
+from . import appearance
+from .appearance import themed
+from .planner import (ALGORITHMS, DEFAULT_ALGORITHM, DEFAULT_STRATEGY, EARLY_DISCOUNT,
+                      PlannerConfig, SearchCancelled, STRATEGIES)
 from .records import ReplaySettings
 from .screen_controls import SecondaryPasswordRequired
 from .target_images import load_target_images, target_labels
 from .updates import REPO_URL, check_update
 
-BG = "#EDF2F8"
-PAPER = "#FFFFFF"
-INK = "#152945"
-MUTED = "#58708B"
-BLUE = "#185EE3"
-NAVY = "#102644"
-LINE = "#E0E8F2"
 FONT = "Microsoft YaHei UI"
 BUG_GUIDE_URL = f"{REPO_URL}/blob/main/BUG_REPORT.md"
 STRATEGY_HELP = (
-    "默认开启激进算法。强烈建议在十倍解救时使用该算法"
+    "默认偏保守，优先降低平均步数。偏激进更看重早通关，可在十倍解救时尝试"
     "（每次开启十倍解救会获赠100次免费步数，并可继承到后续任意对局）。"
 )
 ALGORITHM_HINTS = {
@@ -42,13 +39,15 @@ ALGORITHM_HINTS = {
 TUNING_HELP = (
     "偏激进按早胜分排名，系数越低越看重早通关，越接近 1 越看重平均步数。"
     "偏保守直接比较平均步数。\n\n"
-    "自适应加深只在首轮候选接近时启用，额外分析到第 4 步，可能稍慢。"
+    "智能加深会在候选接近时分析到第 4 步，仍难区分时再尝试第 5 步。"
     "精算混合只对接下来两次提示精算，最终仍按所选策略排名。"
 )
 LOG_COLORS = {
-    "系统": MUTED, "识别": "#627A92", "建议": BLUE, "解救": "#007D6A",
-    "通关": "#007D6A", "分析": "#7252BE", "提醒": "#AD5D00", "异常": "#C32E4C",
+    "系统": "muted", "识别": "muted", "建议": "accent", "解救": "success",
+    "通关": "success", "分析": "analysis", "提醒": "warning", "异常": "danger",
 }
+ACTIVE = ("primary", "pressed", "on_primary")
+INACTIVE = ("inactive", "hover", "muted")
 
 
 def font(size=13, bold=False):
@@ -80,9 +79,9 @@ def rounded(c, x, y, w, h, radius, color):
 
 class Button(tk.Canvas):
     def __init__(self, parent, label, command, width=92, height=36,
-                 colors=("#EAF1FF", "#DCE8FF", BLUE), *, size=13):
+                 colors=("soft", "hover", "accent"), *, size=13):
         super().__init__(parent, width=width, height=height, bd=0, highlightthickness=0,
-                         bg=PAPER, takefocus=True)
+                         bg=parent.winfo_toplevel().palette["paper"], takefocus=True)
         self.command, self.label, self.colors = command, label, colors
         self.size = size
         self.enabled = True
@@ -97,6 +96,10 @@ class Button(tk.Canvas):
         self.bind("<Return>", lambda e: self.invoke())
         self.bind("<space>", lambda e: self.invoke())
 
+    def paint_theme(self, palette):
+        self.configure(bg=palette["paper"])
+        self.draw()
+
     def invoke(self):
         if self.enabled and not self.locked:
             self.command()
@@ -108,7 +111,9 @@ class Button(tk.Canvas):
     def draw(self, event=None):
         self.delete("all")
         w, h = self.winfo_width(), self.winfo_height()
-        base, hover, fg = self.colors if self.enabled else ("#F0F3F7", "#F0F3F7", "#9BAABD")
+        palette = self.winfo_toplevel().palette
+        roles = self.colors if self.enabled else ("disabled", "disabled", "dim")
+        base, hover, fg = (palette[k] for k in roles)
         interactive = self.enabled and not self.locked
         self.configure(cursor="hand2" if interactive else "", takefocus=interactive)
         if self.tk.call("focus") == str(self):
@@ -117,11 +122,49 @@ class Button(tk.Canvas):
         self.create_text(w/2, h/2, text=self.label, font=font(self.size, True), fill=fg)
 
 
+class ThemeButton(Button):
+    def __init__(self, parent, mode, variable):
+        self.mode = mode
+        self.variable = variable
+        super().__init__(parent, appearance.MODES[mode], lambda: variable.set(mode),
+                         100 if mode == "system" else 72, 36)
+        self.paint_theme(parent.winfo_toplevel().palette)
+
+    def paint_theme(self, palette):
+        self.configure(bg=palette["banner"])
+        self.draw()
+
+    def draw(self, event=None):
+        self.delete("all")
+        active = self.variable.get() == self.mode
+        self.configure(cursor="hand2")
+        bg = "#DDEBFF" if active else "#294B73" if self.hover else "#1D3655"
+        fg = "#173D76" if active else "#D2E1F6"
+        if self.tk.call("focus") == str(self):
+            rounded(self, 0, 0, self.winfo_width(), 36, 10, "#70B1FE")
+        rounded(self, 2, 2, self.winfo_width()-4, 32, 8, bg)
+        x, y = 20, 18
+        if self.mode == "system":
+            self.create_rectangle(x-7, y-6, x+7, y+3, outline=fg)
+            self.create_line(x, y+3, x, y+6, fill=fg)
+            self.create_line(x-4, y+6, x+5, y+6, fill=fg)
+        elif self.mode == "light":
+            self.create_oval(x-4, y-4, x+4, y+4, outline=fg)
+            for i in range(8):
+                dx, dy = math.cos(i*math.pi/4), math.sin(i*math.pi/4)
+                self.create_line(x+6*dx, y+6*dy, x+8*dx, y+8*dy, fill=fg)
+        else:
+            self.create_oval(x-7, y-7, x+7, y+7, fill=fg, outline="")
+            self.create_oval(x-3, y-9, x+9, y+3, fill=bg, outline="")
+        self.create_text(33, 18, text=self.label, anchor="w", fill=fg, font=font(13, active))
+
+
 class ChoiceBar(tk.Frame):
     """Keep both choices visible, including the selection while a task runs."""
 
     def __init__(self, parent, variable, choices, *, size=16, height=44):
-        super().__init__(parent, bg=PAPER)
+        super().__init__(parent, bg=parent.winfo_toplevel().palette["paper"])
+        self.color_roles = {"bg": "paper"}
         self.variable = variable
         self.buttons = {}
         for col, (value, label) in enumerate(choices.items()):
@@ -135,9 +178,9 @@ class ChoiceBar(tk.Frame):
     def refresh(self, *_):
         for value, button in self.buttons.items():
             if value == self.variable.get():
-                button.colors = (BLUE, "#134DC2", PAPER)
+                button.colors = ACTIVE
             else:
-                button.colors = ("#EDF2F8", "#DCE8FF", MUTED)
+                button.colors = INACTIVE
             button.draw()
 
     def lock(self, locked):
@@ -148,26 +191,32 @@ class ChoiceBar(tk.Frame):
 
 class StrategyHelp(tk.Canvas):
     def __init__(self, parent, text=STRATEGY_HELP):
-        super().__init__(parent, width=24, height=24, bg=PAPER, bd=0,
+        super().__init__(parent, width=24, height=24, bg=parent.winfo_toplevel().palette["paper"], bd=0,
                          highlightthickness=0, cursor="question_arrow", takefocus=True)
-        self.circle = self.create_oval(2, 2, 22, 22, fill="#EAF1FF", outline=BLUE)
-        self.create_text(12, 12, text="?", fill=BLUE, font=font(15, True))
-        self.tip = tk.Label(self.winfo_toplevel(), text=text, wraplength=340,
-                            font=font(14), justify="left", padx=15, pady=11, bg=NAVY, fg=PAPER)
+        self.circle = self.create_oval(2, 2, 22, 22, outline="")
+        self.mark = self.create_text(12, 12, text="?", font=font(15, True))
+        self.paint_theme(self.winfo_toplevel().palette)
+        self.tip = themed(tk.Label, self.winfo_toplevel(), text=text, wraplength=340,
+                            font=font(14), justify="left", padx=15, pady=11, bg="tooltip", fg="on_primary")
         for event in ("<Enter>", "<FocusIn>"):
             self.bind(event, self.show)
         for event in ("<Leave>", "<FocusOut>", "<Escape>", "<Unmap>"):
             self.bind(event, self.hide)
 
+    def paint_theme(self, palette):
+        self.configure(bg=palette["paper"])
+        self.itemconfigure(self.circle, fill=palette["soft"], outline=palette["accent"])
+        self.itemconfigure(self.mark, fill=palette["accent"])
+
     def show(self, event=None):
         # Keep the hint in the console so it never activates another window.
-        self.itemconfigure(self.circle, fill="#CFE3FF")
+        self.itemconfigure(self.circle, fill=self.winfo_toplevel().palette["selection"])
         left = self.winfo_rootx() - self.winfo_toplevel().winfo_rootx()
         self.tip.place(in_=self, x=max(48, self.tip.winfo_reqwidth() - left + 6), y=-6, anchor="se")
         self.tip.lift()
 
     def hide(self, event=None):
-        self.itemconfigure(self.circle, fill="#EAF1FF")
+        self.itemconfigure(self.circle, fill=self.winfo_toplevel().palette["soft"])
         self.tip.place_forget()
 
 
@@ -175,7 +224,10 @@ class ControlPanel:
     def __init__(self, root):
         self.root = root
         root.title("解救啵咕  ·  控制台")
-        root.configure(bg=BG)
+        self.theme = tk.StringVar(value=appearance.load_mode())
+        self.applied_theme = self.resolve_theme()
+        root.palette = appearance.DARK if self.applied_theme == "dark" else appearance.LIGHT
+        root.configure(bg=root.palette["bg"])
         root.geometry(f"880x{min(810, max(640, root.winfo_screenheight()-100))}")
         root.minsize(660, 640)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -188,10 +240,10 @@ class ControlPanel:
         self.status = tk.StringVar(value="准备就绪")
         self.rounds = tk.StringVar(value="1")
         self.tenfold = tk.BooleanVar(value=False)
-        self.strategy = tk.StringVar(value="aggressive")
-        self.algorithm = tk.StringVar(value="fast")
+        self.strategy = tk.StringVar(value=DEFAULT_STRATEGY)
+        self.algorithm = tk.StringVar(value=DEFAULT_ALGORITHM)
         self.discount = tk.StringVar(value=str(EARLY_DISCOUNT))
-        self.adaptive = tk.BooleanVar(value=False)
+        self.adaptive = tk.BooleanVar(value=True)
         self.cards = []
         self.replay = ReplaySettings.load()
         self.filter = tk.StringVar(value="全部")
@@ -207,31 +259,53 @@ class ControlPanel:
         root.bind("<Configure>", self.compact_layout, add="+")
         self.refresh()
         root.after(60, self.poll)
+        self.theme.trace_add("write", self.change_theme)
+        root.after_idle(self.update_title_bar)
+        root.after(1500, self.follow_system)
 
     def setup_style(self):
         style = ttk.Style(self.root)
         style.theme_use("clam")
-        style.configure("TCombobox", padding=7, arrowsize=14, bordercolor=LINE,
-                        lightcolor=PAPER, darkcolor=PAPER, arrowcolor=MUTED)
-        style.map("TCombobox", fieldbackground=[("readonly", "#F5F8FC")],
-                  selectbackground=[("readonly", "#F5F8FC")],
-                  selectforeground=[("readonly", INK)], bordercolor=[("focus", BLUE)])
-        style.configure("TSpinbox", padding=7, arrowsize=14, foreground=INK,
-                        fieldbackground="#F5F8FC", bordercolor=LINE, arrowcolor=MUTED)
-        style.configure("Vertical.TScrollbar", arrowsize=11, troughcolor=PAPER,
-                        background="#CAD6E6", borderwidth=0, gripcount=0)
+        appearance.style_fields(self.root)
         self.root.option_add("*TCombobox*Listbox.font", font())
 
+    def resolve_theme(self):
+        mode = self.theme.get()
+        return appearance.system_theme() if mode == "system" else mode
+
+    def update_title_bar(self):
+        appearance.title_bar(self.root, self.applied_theme == "dark")
+
+    def apply_theme(self):
+        self.applied_theme = self.resolve_theme()
+        palette = appearance.DARK if self.applied_theme == "dark" else appearance.LIGHT
+        self.root.palette = palette
+        self.root.configure(bg=palette["bg"])
+        appearance.recolor(self.root, palette)
+        for canvas in self.cards:
+            canvas.itemconfigure("surface", fill=palette["paper"])
+        appearance.style_fields(self.root)
+        self.log_styles()
+        self.update_title_bar()
+
+    def change_theme(self, *_):
+        self.apply_theme()
+        try:
+            appearance.save_mode(self.theme.get())
+        except OSError:
+            self.log("无法保存外观设置，当前窗口仍会使用所选主题。", "提醒")
+
+    def follow_system(self):
+        if self.theme.get() == "system" and self.resolve_theme() != self.applied_theme:
+            self.apply_theme()
+        self.root.after(1500, self.follow_system)
+
     def header(self):
-        bar = tk.Canvas(self.root, height=76, bg=NAVY, highlightthickness=0)
+        bar = themed(tk.Canvas, self.root, height=76, bg="banner", highlightthickness=0)
         self.banner = bar
         bar.pack(fill="x")
         def paint(e):
             bar.delete("art")
-            x = e.width - 174
-            for dx, color in ((0, "#163559"), (-32, "#1A4066"), (-64, "#1D4C76")):
-                bar.create_polygon(x+dx,0, x+dx+30,0, x+dx-35,76, x+dx-65,76,
-                                   fill=color, tags="art")
             for pts, color in [
                 ((25,28,45,15,65,28,45,39), "#A2F6FF"),
                 ((25,28,45,39,45,61,25,49), "#3BC6E5"),
@@ -241,23 +315,31 @@ class ControlPanel:
             ]:
                 bar.create_polygon(*pts, fill=color, tags="art")
             bar.create_text(81, 37, anchor="w", text="解救啵咕", fill="white", font=font(23, True), tags="art")
-            bar.create_text(190, 39, anchor="w", text="自动游玩控制台", fill="#AFC8E7", font=font(13), tags="art")
+            if e.width >= 800:
+                bar.create_text(190, 39, anchor="w", text="自动游玩控制台", fill="#AFC8E7", font=font(13), tags="art")
+            self.badge.place(x=308 if e.width >= 800 else 190, rely=.5, anchor="w")
             bar.move("art", 0, (e.height - 76) / 2)
         bar.bind("<Configure>", paint)
         self.badge = tk.Label(bar, textvariable=self.status, font=font(13, True),
-                              bg="#1C4160", fg="#74EDD7", padx=14, pady=6)
-        self.badge.place(relx=1, x=-22, rely=.5, anchor="e")
+                              bg="#1C4160", fg="#74EDD7", padx=12, pady=5)
+        switch = themed(tk.Frame, bar, bg="banner")
+        switch.place(relx=1, x=-18, rely=.5, anchor="e")
+        self.theme_buttons = {}
+        for mode in appearance.MODES:
+            button = ThemeButton(switch, mode, self.theme)
+            button.pack(side="left")
+            self.theme_buttons[mode] = button
 
     def card(self, height=0):
         expand = not height
-        canvas = tk.Canvas(self.root, bg=BG, highlightthickness=0, height=height)
+        canvas = themed(tk.Canvas, self.root, bg="bg", highlightthickness=0, height=height)
         self.cards.append(canvas)
         canvas.pack(fill="both" if expand else "x", expand=expand, padx=18, pady=(10, 0))
-        panel = tk.Frame(canvas, bg=PAPER)
+        panel = themed(tk.Frame, canvas, bg="paper")
         item = canvas.create_window(12, 10, window=panel, anchor="nw")
         def layout(e):
             canvas.delete("surface")
-            surface = rounded(canvas, 0, 0, e.width, e.height, 14, PAPER)
+            surface = rounded(canvas, 0, 0, e.width, e.height, 14, self.root.palette["paper"])
             canvas.addtag_withtag("surface", surface)
             canvas.tag_lower("surface")
             canvas.itemconfigure(item, width=max(1, e.width-24), height=max(1, e.height-20))
@@ -280,9 +362,9 @@ class ControlPanel:
         box = self.card(90)
         for col, (label, weight) in enumerate((("游戏窗口", 46), ("目标通关局数", 19), ("十倍解救", 35))):
             box.columnconfigure(col, weight=weight, uniform="game")
-            tk.Label(box, text=label, font=font(15, True), fg=INK, bg=PAPER, bd=0).grid(
+            themed(tk.Label, box, text=label, font=font(15, True), fg="ink", bg="paper", bd=0).grid(
                 row=0, column=col, sticky="w" if col == 0 else "", padx=6, pady=(0, 3))
-        window = tk.Frame(box, bg=PAPER)
+        window = themed(tk.Frame, box, bg="paper")
         window.grid(row=1, column=0, sticky="ew", padx=5)
         self.reload = Button(window, "刷新", self.refresh, 60, 38, size=14)
         self.reload.pack(side="right", padx=(8, 0))
@@ -299,11 +381,11 @@ class ControlPanel:
         box = self.card(126)
         for col, (title, weight) in enumerate((("求解算法", 63), ("评分策略", 37))):
             box.columnconfigure(col, weight=weight, uniform="algorithms")
-            heading = tk.Frame(box, bg=PAPER)
+            heading = themed(tk.Frame, box, bg="paper")
             heading.grid(row=0, column=col, sticky="w", padx=6)
-            tk.Label(heading, text=title, font=font(15, True), fg=INK, bg=PAPER, bd=0).pack(side="left")
+            themed(tk.Label, heading, text=title, font=font(15, True), fg="ink", bg="paper", bd=0).pack(side="left")
             if col == 0:
-                self.algorithm_hint = tk.Label(heading, font=font(12), fg=MUTED, bg=PAPER)
+                self.algorithm_hint = themed(tk.Label, heading, font=font(12), fg="muted", bg="paper")
                 self.algorithm_hint.pack(side="left", padx=8)
             else:
                 self.strategy_help = StrategyHelp(heading)
@@ -312,16 +394,17 @@ class ControlPanel:
         self.algorithm_box.grid(row=1, column=0, sticky="ew", padx=4)
         self.strategy_box = ChoiceBar(box, self.strategy, STRATEGIES, size=14, height=40)
         self.strategy_box.grid(row=1, column=1, sticky="ew", padx=4)
-        row = tk.Frame(box, bg=PAPER)
+        row = themed(tk.Frame, box, bg="paper")
         row.grid(row=2, column=0, columnspan=2, sticky="ew", padx=6, pady=(4, 0))
-        tk.Label(row, text="早胜系数", font=font(13, True), bg=PAPER, fg=INK).pack(side="left")
+        themed(tk.Label, row, text="早胜系数", font=font(13, True), bg="paper", fg="ink").pack(side="left")
         self.coefficient = ttk.Spinbox(row, from_=0.5, to=0.999, increment=0.01, format="%.3f", width=6,
                                        textvariable=self.discount, justify="center", font=font(14))
         self.coefficient.pack(side="left", padx=(6, 4))
-        self.coefficient_hint = tk.Label(row, font=font(12), fg=MUTED, bg=PAPER)
+        self.coefficient_hint = themed(tk.Label, row, font=font(12), fg="muted", bg="paper")
         self.coefficient_hint.pack(side="left", padx=(0, 14))
-        self.adaptive_box = tk.Checkbutton(row, text="自适应加深", variable=self.adaptive,
-                                           font=font(14, True), bg=PAPER, fg=INK, activebackground=PAPER)
+        self.adaptive_box = themed(tk.Checkbutton, row, text="智能加深", variable=self.adaptive,
+                                           font=font(14, True), bg="paper", fg="ink", activeforeground="accent",
+                                           activebackground="paper", selectcolor="field", disabledforeground="dim")
         self.adaptive_box.pack(side="left")
         self.tuning_help = StrategyHelp(row, TUNING_HELP)
         self.tuning_help.pack(side="left", padx=3)
@@ -338,20 +421,20 @@ class ControlPanel:
         self.coefficient.configure(state="normal" if enabled else "disabled")
 
     def reset_search(self):
-        self.algorithm.set("fast")
-        self.strategy.set("aggressive")
+        self.algorithm.set(DEFAULT_ALGORITHM)
+        self.strategy.set(DEFAULT_STRATEGY)
         self.discount.set(str(EARLY_DISCOUNT))
-        self.adaptive.set(False)
+        self.adaptive.set(True)
 
     def script_controls(self):
         box = self.card(68)
-        tk.Label(box, text="脚本控制", font=font(15, True), fg=INK, bg=PAPER).grid(
+        themed(tk.Label, box, text="脚本控制", font=font(15, True), fg="ink", bg="paper").grid(
             row=0, column=0, padx=(5, 12))
         self.preview = Button(box, "预览下一步", lambda: self.launch(False), 110, 48, size=16)
         self.play = Button(box, "▶   自动游玩", lambda: self.launch(True), 132, 48,
-                           (BLUE, "#134DC2", PAPER), size=16)
+                           ACTIVE, size=16)
         self.cancel = Button(box, "■   停止", self.request_stop, 90, 48,
-                             ("#FFE8ED", "#FFD3DC", "#BD284A"), size=16)
+                             ("danger_bg", "danger_hover", "danger"), size=16)
         self.cancel.enabled = False
         for col, button in enumerate((self.preview, self.play, self.cancel), 1):
             box.columnconfigure(col, weight=1, uniform="actions")
@@ -364,14 +447,14 @@ class ControlPanel:
         self.skip_tab = Button(box, "不保存", lambda: self.set_saving(False), 70, 42)
         self.save_tab.grid(row=0, column=0, padx=(2, 0), pady=4)
         self.skip_tab.grid(row=0, column=1)
-        path_box = tk.Frame(box, bg=PAPER)
+        path_box = themed(tk.Frame, box, bg="paper")
         path_box.grid(row=0, column=2, sticky="ew", padx=(12, 8))
-        self.path_title = tk.Label(path_box, text="保存位置", bg=PAPER, fg=MUTED, font=font(12, True))
+        self.path_title = themed(tk.Label, path_box, text="保存位置", bg="paper", fg="muted", font=font(12, True))
         self.path_title.pack(anchor="w")
         self.path_text = tk.StringVar()
-        self.path_field = tk.Entry(path_box, textvariable=self.path_text, state="readonly",
-                                   readonlybackground=PAPER, fg=INK, relief="flat", width=1,
-                                   font=font(13), selectbackground="#CFE3FF", selectforeground=INK)
+        self.path_field = themed(tk.Entry, path_box, textvariable=self.path_text, state="readonly",
+                                   readonlybackground="paper", fg="ink", relief="flat", width=1,
+                                   font=font(13), selectbackground="selection", selectforeground="ink")
         self.path_field.pack(fill="x", pady=(2, 0))
         self.path_field.bind("<Double-Button-1>", self.open_records)
         self.choose_btn = Button(box, "更改路径", self.choose_folder, 82)
@@ -379,14 +462,14 @@ class ControlPanel:
         self.open_btn = Button(box, "打开", self.open_records, 56)
         self.open_btn.grid(row=0, column=4)
         self.default_btn = Button(box, "恢复默认", lambda: self.change_folder(None), 76, 36,
-                                  (PAPER, BG, MUTED))
+                                  ("paper", "bg", "muted"))
         self.default_btn.grid(row=0, column=5)
         self.set_records(self.replay.location)
         self.draw_tabs()
 
     def draw_tabs(self):
         for tab, active in ((self.save_tab, self.replay.enabled), (self.skip_tab, not self.replay.enabled)):
-            tab.colors = (BLUE, "#134DC2", PAPER) if active else ("#EDF2F8", "#DCE8FF", MUTED)
+            tab.colors = ACTIVE if active else INACTIVE
             tab.draw()
 
     def set_saving(self, enabled):
@@ -424,14 +507,14 @@ class ControlPanel:
         for i, (key, text) in enumerate([("round","已通关 / 目标"), ("step","本局操作"), ("cleared","已去冰"),
                                          ("hint","解救提示"), ("position","建议落点"), ("target","格子类型")]):
             box.columnconfigure(i, weight=1, uniform="stats")
-            cell = tk.Frame(box, bg=PAPER)
+            cell = themed(tk.Frame, box, bg="paper")
             cell.grid(row=0, column=i, sticky="ew", pady=3)
             if i:
-                tk.Frame(cell, bg=LINE, width=1).pack(side="left", fill="y", pady=4)
-            tk.Label(cell, text=text, font=font(12), fg=MUTED, bg=PAPER).pack()
+                themed(tk.Frame, cell, bg="line", width=1).pack(side="left", fill="y", pady=4)
+            themed(tk.Label, cell, text=text, font=font(12), fg="muted", bg="paper").pack()
             var = self.metrics[key] = tk.StringVar(value="—")
-            tk.Label(cell, textvariable=var, font=font(17, True), bg=PAPER,
-                     fg=BLUE if key in ("hint","position") else INK).pack(pady=(4, 0))
+            themed(tk.Label, cell, textvariable=var, font=font(17, True), bg="paper",
+                     fg="accent" if key in ("hint","position") else "ink").pack(pady=(4, 0))
 
     def reset_metrics(self):
         for value in self.metrics.values():
@@ -439,49 +522,52 @@ class ControlPanel:
 
     def logs(self):
         box = self.card()
-        bar = tk.Frame(box, bg=PAPER)
+        bar = themed(tk.Frame, box, bg="paper")
         bar.pack(fill="x", padx=5, pady=(0, 7))
-        tk.Label(bar, text="运行日志", font=font(16, True), fg=INK, bg=PAPER).pack(side="left", padx=(0,16))
+        themed(tk.Label, bar, text="运行日志", font=font(16, True), fg="ink", bg="paper").pack(side="left", padx=(0,16))
         for label in ("全部", "关键", "异常"):
-            tk.Radiobutton(bar, text=label, indicatoron=False, value=label, variable=self.filter,
-                           command=self.render, fg=BLUE, bg=PAPER, font=font(12, True),
-                           selectcolor="#E8F0FF", activebackground="#EDF3FF", bd=0, padx=11,
+            themed(tk.Radiobutton, bar, text=label, indicatoron=False, value=label, variable=self.filter,
+                           command=self.render, fg="accent", bg="paper", font=font(12, True),
+                           selectcolor="soft", activebackground="hover", activeforeground="ink", bd=0, padx=11,
                            pady=5, cursor="hand2", highlightthickness=0).pack(side="left")
-        Button(bar, "清空", self.clear, 60, 32, (PAPER, BG, MUTED)).pack(side="right")
+        Button(bar, "清空", self.clear, 60, 32, ("paper", "bg", "muted")).pack(side="right")
         self.copy_btn = Button(bar, "复制日志", self.copy, 86, 32)
         self.copy_btn.pack(side="right")
-        tk.Frame(box, bg=LINE, height=1).pack(fill="x", padx=5)
+        themed(tk.Frame, box, bg="line", height=1).pack(fill="x", padx=5)
         scroll = ttk.Scrollbar(box)
         scroll.pack(side="right", fill="y", pady=6)
-        self.view = tk.Text(box, bg=PAPER, fg=INK, font=font(14), wrap="char", relief="flat",
+        self.view = themed(tk.Text, box, bg="paper", fg="ink", font=font(14), wrap="char", relief="flat",
                             state="disabled", padx=6, pady=10, bd=0, highlightthickness=0,
-                            selectbackground="#CFE3FF", spacing2=4, yscrollcommand=scroll.set,
+                            selectbackground="selection", spacing2=4, yscrollcommand=scroll.set,
                             height=1, width=1, tabs=(78, 130))
         self.view.pack(fill="both", expand=True, pady=(4,0))
         scroll.configure(command=self.view.yview)
-        self.view.tag_configure("clock", font=("Consolas", -13), foreground="#7588A0")
+        self.log_styles()
+
+    def log_styles(self):
+        self.view.tag_configure("clock", font=("Consolas", -13), foreground=self.root.palette["clock"])
         self.view.tag_configure("body", lmargin2=130)
         for kind, color in LOG_COLORS.items():
-            self.view.tag_configure(kind, foreground=color, font=font(13, True))
+            self.view.tag_configure(kind, foreground=self.root.palette[color], font=font(13, True))
 
     def status_bar(self):
-        bar = tk.Frame(self.root, bg=BG)
+        bar = themed(tk.Frame, self.root, bg="bg")
         bar.pack(side="bottom", fill="x", padx=23, pady=6)
-        link = dict(bg=BG, fg=BLUE, activebackground=BG, activeforeground=NAVY,
+        link = dict(bg="bg", fg="accent", activebackground="bg", activeforeground="ink",
                     bd=0, highlightthickness=0, padx=0, pady=0, relief="flat",
                     cursor="hand2", font=(FONT, -12, "underline"))
-        self.bug_link = tk.Button(bar, text="提交 Bug", command=lambda: webbrowser.open(BUG_GUIDE_URL), **link)
+        self.bug_link = themed(tk.Button, bar, text="提交 Bug", command=lambda: webbrowser.open(BUG_GUIDE_URL), **link)
         self.bug_link.pack(side="right", padx=(12, 0))
-        self.repo_link = tk.Button(bar, text="GitHub 仓库", command=lambda: webbrowser.open(REPO_URL), **link)
+        self.repo_link = themed(tk.Button, bar, text="GitHub 仓库", command=lambda: webbrowser.open(REPO_URL), **link)
         self.repo_link.pack(side="right")
-        self.update_label = tk.Button(bar, text="正在检查更新…", state="disabled",
-                                      disabledforeground=MUTED, **link)
+        self.update_label = themed(tk.Button, bar, text="正在检查更新…", state="disabled",
+                                      disabledforeground="muted", **link)
         self.update_label.configure(cursor="", font=font(12))
         self.update_label.pack(side="right", padx=12)
-        self.version_label = tk.Label(bar, text=f"v{__version__}", bg=BG, fg=INK, font=font(12))
+        self.version_label = themed(tk.Label, bar, text=f"v{__version__}", bg="bg", fg="ink", font=font(12))
         self.version_label.pack(side="right")
         self.footer = tk.StringVar()
-        tk.Label(bar, textvariable=self.footer, bg=BG, fg=MUTED, font=font(12),
+        themed(tk.Label, bar, textvariable=self.footer, bg="bg", fg="muted", font=font(12),
                  anchor="w").pack(side="left", fill="x", expand=True)
 
     def check_for_updates(self):
