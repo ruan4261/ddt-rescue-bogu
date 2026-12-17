@@ -18,7 +18,7 @@ import time
 from . import __version__
 from .line_planner import FAST_SEARCH_SECONDS
 from .model import TargetType, WINNING_LINES, WINNING_LINE_MASKS, legal_moves, move_effect, has_won
-from .planner import EARLY_DISCOUNT, STRATEGIES, SearchCancelled, early_score
+from .planner import ALGORITHMS, EARLY_DISCOUNT, STRATEGIES, SearchCancelled, early_score
 from .vision import ASSET_DIR
 
 
@@ -147,6 +147,9 @@ def analyze(state, clue, plan, planner):
     config = getattr(getattr(planner, "rollout_planner", None), "config", None)
     means, routes, costs = map(dict, (plan.candidate_estimates, plan.route_scores, plan.costs))
     early = dict(plan.early_scores)
+    discount = config.discount if config else EARLY_DISCOUNT
+    short_wins = dict(plan.short_wins)
+    screening_means = dict(plan.screening_means)
     aggressive = config and config.strategy == "aggressive"
     leader = None
     if plan.finalists:
@@ -164,8 +167,8 @@ def analyze(state, clue, plan, planner):
         samples = costs.get(m, ())
         n = len(samples)
         paired = None
-        if n and leader:
-            diff = [(early_score(b) - early_score(a) if aggressive else a - b)
+        if n and leader and (not plan.deepened or m in plan.finalists):
+            diff = [(early_score(b, discount) - early_score(a, discount) if aggressive else a - b)
                     for a, b in zip(samples, costs[leader])]
             paired = dict(n=len(diff), gap=statistics.fmean(diff),
                           error=statistics.stdev(diff)/len(diff)**.5 if len(diff)>1 else None)
@@ -189,7 +192,8 @@ def analyze(state, clue, plan, planner):
                          effect=cells(effect), advanced=advanced, live=live, wins=lines(after),
                          gaps=[(mask & ~after).bit_count() for mask in WINNING_LINE_MASKS],
                          early=early.get(m), estimate=means.get(m), route=routes.get(m), count=n, paired=paired,
-                         first_mean=statistics.fmean(samples[:config.rollouts]) if n and config else None,
+                         short_win=short_wins.get(m),
+                         first_mean=screening_means.get(m),
                          distribution=dict(Counter(samples)), samples=samples,
                          stddev=statistics.stdev(samples) if n>1 else None,
                          finalist=m in plan.finalists, close=m in plan.close))
@@ -201,14 +205,16 @@ def analyze(state, clue, plan, planner):
     elif not config:
         reason = "按精确求解结果选择剩余期望次数最少的落点。"
     elif not costs:
-        reason = "时间预算内未完成首批模拟，采用三步连线估值。"
+        reason = "时间预算内未完成首批模拟，采用连线估值。"
     elif len(plan.close) > 1:
-        reason = f"{len(plan.close)} 个落点与终选中{objective}的落点相差不超过一个配对标准误。优先多去冰，再按三步连线估值排序。"
+        reason = f"{len(plan.close)} 个落点与终选中{objective}的落点相差不超过一个配对标准误。优先多去冰，再按连线估值排序。"
     else:
         reason = f"该落点在终选中{objective}，其他落点差距均超过一个配对标准误。"
     return dict(chosen=plan.move.index, reason=reason, estimate=plan.expected_moves,
                 strategy=STRATEGIES[config.strategy] if config else "全局精确",
-                early_discount=EARLY_DISCOUNT, prompt_model="frozen_counts",
+                algorithm=ALGORITHMS[config.algorithm] if config else "全局精确",
+                deepened=plan.deepened, depth_limited=plan.depth_limited,
+                early_discount=discount, prompt_model="frozen_counts",
                 leader=leader.index if leader else None, candidates=rows,
                 blocked=cells(blocked), time_limited=plan.time_limited,
                 config=asdict(config) if config else None, planner=type(planner).__name__,

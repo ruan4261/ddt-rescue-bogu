@@ -91,6 +91,7 @@ function detail(s,r){
  const hist=Object.entries(r.distribution), max=Math.max(...Object.values(r.distribution));
  let html='<section><h2>'+pos(r.cell)+' '+names[r.target]+' · '+r.status+'</h2><p>预计去冰　'+effect+'</p><p>推进连线　'+r.advanced.map(ln).join('、')+'　｜　有效路线　'+(r.live.map(ln).join('、')||'无')+'</p>';
  if(r.wins.length)html+='<p>可完成　'+r.wins.map(ln).join('、')+'</p>';
+ if(r.short_win!=null)html+='<p>点此格后，接下来两步内的最优通关率　'+fmt(100*r.short_win,3)+'%（按剩余数量精算）</p>';
  if(r.status==='有效路线被覆盖'){
  const better=s.candidates.filter(c=>c.target===r.target&&c.live.length>r.live.length&&r.live.every(l=>c.live.includes(l)));
  html+='<p>以下同类落点能推进以上所有有效路线，并保留额外路线　'+better.map(c=>pos(c.cell)).join('、')+'</p>'
@@ -106,8 +107,9 @@ function decisions(s){
  if(!s)return '<p>选择时间线中的一步，查看当时的全部候选落点。</p>'+timeline();
  const rows=s.candidates;
  return '<div class="bar"><h2>合法落点 · '+rows.length+'</h2><small class="push">点击行查看详情，悬停定位</small></div>'+
+ '<p>'+s.algorithm+' · '+s.strategy+(s.config?.strategy==='aggressive'?' · 系数 '+s.early_discount:'')+(s.config?.adaptive?' · '+(s.deepened?'已加深到第 4 步':s.depth_limited?'加深未完成，沿用原搜索':'未触发加深'):'')+'</p>'+
  table('落点|目标|新救|连线估值|均值¹|早胜分|样本|筛选结果',rows.map((r,i)=>row([pos(r.cell),names[r.target],r.effect.length,fmt(r.route),s.config&&!r.count&&!r.wins.length?'—':fmt(r.estimate),fmt(r.early,4),r.count,r.status],s.chosen===r.cell?'selected':'',i)))+
- '<small>¹ 含本步，越小越好。不同样本量的均值仅供参考，未模拟的必胜格记为 1。三步连线估值单独列出。偏激进优先早胜分，每多一步得分乘 '+s.early_discount+'，取模拟平均，越高越好。偏保守优先平均步数。</small><div id="detail"></div>'+
+ '<small>¹ 含本步，越小越好。不同样本量或搜索深度的均值仅供参考，未模拟的必胜格记为 1。偏激进优先早胜分，每多一步得分乘 '+s.early_discount+'，取模拟平均，越高越好。偏保守优先平均步数。</small><div id="detail"></div>'+
  '<details><summary>求解参数与筛选规则</summary><p>'+s.planner+' · '+(s.time_limited?'达到时限':'正常结束')+'</p>'+
  (s.config?'<p>随机种子 '+s.config.seed+'　首轮 '+s.config.rollouts+'　追加预算 '+s.config.refinement_budget+'　搜索上限 '+s.budget_s+' 秒　模拟步数上限 '+s.config.max_depth+'</p><p>提示按每类未救目标数量占比抽取。各落点共用同一批随机序列，首轮按 2.5 个配对标准误筛选。国王提示额外保留全部国王格与最佳普通格。最终在 1 个标准误内优先多救，再按连线估值排序。</p>':'')+
  '<p>原始样本序列保存在导出的 JSON 中。</p></details>';

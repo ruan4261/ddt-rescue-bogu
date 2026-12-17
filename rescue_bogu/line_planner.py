@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import lru_cache
 from threading import Event
 from time import perf_counter
@@ -17,8 +18,8 @@ from .model import (
     legal_moves,
     move_effect,
 )
-from .planner import Planner, PlannerConfig, PlanningResult, SearchCancelled
-from .rollout import FULL_MASK, RolloutPolicy
+from .planner import EARLY_DISCOUNT, Planner, PlannerConfig, PlanningResult, SearchCancelled
+from .rollout import FULL_MASK, KING, RolloutPolicy
 
 ALL_LINE_ROUTE_WEIGHT = 0.05
 ROLLOUT_COUNT = 4 * 7 * 7
@@ -114,7 +115,7 @@ class FastLinePlanner:
         self._third_cache = {}
         self.replies = {}
 
-    def choose_move(self, state: GameState, clue: TargetType | int) -> PlanningResult:
+    def choose_move(self, state: GameState, clue: TargetType | int, *, shallow=False) -> PlanningResult:
         if state.board != self.board:
             raise ValueError("line planner cannot be reused with a different board")
         clue = TargetType(clue)
@@ -138,6 +139,9 @@ class FastLinePlanner:
             if move in dominated:
                 continue
             remaining = frozen & ~move_effect(self.board, move.index, clue)
+            if shallow:
+                ranked.append((move, 1.0 + self._state_value(FULL_MASK ^ remaining)))
+                continue
             value = sum(n * self._reply(remaining, c)
                         for c, n in self.policy.distribution(remaining))
             ranked.append((move, 2.0 + value / remaining.bit_count()))
@@ -154,10 +158,10 @@ class FastLinePlanner:
     def _reply(self, frozen, clue):
         choices = sorted(self._successors(frozen, clue))
         if choices[0][0] == 0:
-            self.replies[frozen, clue] = 0
+            self.replies[2, frozen, clue] = 0
             return 0.0
         score, best = min((self._third_step(after), after) for _, after in choices[:2])
-        self.replies[frozen, clue] = best
+        self.replies[2, frozen, clue] = best
         return score
 
     def _third_step(self, frozen):
@@ -206,10 +210,107 @@ class FastLinePlanner:
         return value
 
 
+class ContinuationSearch:
+    """Search future decisions on the frozen masks of one real turn."""
+
+    def __init__(self, lines: FastLinePlanner, config: PlannerConfig):
+        self.lines = lines
+        self.policy = lines.policy
+        self.config = config
+        self.win_cache = {}
+
+    def one_draw_win(self, frozen):
+        """Exact probability of a winning move on the next draw."""
+        if frozen in self.win_cache:
+            return self.win_cache[frozen]
+        king = self.policy.classes[KING] & frozen
+        winning = self.policy.finishing_cells(frozen)
+        if winning:
+            # Every King clue can also take an ordinary winning cell.
+            winning |= king
+        elif king:
+            # A cross may close a line even without a single-cell gap.
+            if any(bit & king and has_won(FULL_MASK ^ (frozen & ~effect))
+                   for bit, effect, _ in self.policy.options[KING]):
+                winning = king
+        probability = winning.bit_count() / frozen.bit_count()
+        self.win_cache[frozen] = probability
+        return probability
+
+    def short_replies(self, frozen):
+        """Bellman backup over two future draws. Break ties by route value."""
+        total = 0.0
+        for clue, count in self.policy.distribution(frozen):
+            self._check_stop()
+            default = self.lines.replies[2, frozen, clue]
+            if default == 0:
+                total += count
+                continue
+            # _reply already checked *all* legal successors for direct wins.
+            chance, _, _, best = max(
+                (self.one_draw_win(after), after == default, -cost, after)
+                for cost, after in self.lines._successors(frozen, clue)
+            )
+            self.lines.replies[2, frozen, clue] = best
+            total += count * chance
+            for hint, _ in self.policy.distribution(best):
+                key = (3, best, hint)
+                if key not in self.lines.replies:
+                    value, after = min(self.lines._successors(best, hint))
+                    self.lines.replies[key] = after if value else 0
+        return total / frozen.bit_count()
+
+    def _check_stop(self):
+        if self.lines.stop_event is not None and self.lines.stop_event.is_set():
+            raise SearchCancelled("加深求解已取消，未发送点击。")
+
+    def _fourth_value(self, frozen, replies):
+        # Exact draw weights, with a line estimate beyond the fourth click.
+        result = 0.0
+        for hint, count in self.policy.distribution(frozen):
+            cost, after = min(self.lines._successors(frozen, hint))
+            replies[4, frozen, hint] = after if cost else 0
+            utility = self.config.discount ** cost if self.config.strategy == "aggressive" else -cost
+            result += count * utility
+        return result / frozen.bit_count()
+
+    def deepen(self, starts, deadline):
+        # Leave half of the remaining budget for paired full-game simulations.
+        cutoff = (perf_counter() + deadline) / 2
+        replies = {}
+        values = {}
+        for frozen in starts:
+            for clue, _ in self.policy.distribution(frozen):
+                after = self.lines.replies.get((2, frozen, clue))
+                if after is None:
+                    after = self.policy.advance(frozen, clue)
+                if not after:
+                    continue
+                for hint, _ in self.policy.distribution(after):
+                    self._check_stop()
+                    if perf_counter() >= cutoff:
+                        return None
+                    key = (3, after, hint)
+                    if key in replies:
+                        continue
+                    choices = sorted(self.lines._successors(after, hint))
+                    if not choices[0][0]:
+                        replies[key] = 0
+                        continue
+                    # Investigate two promising third moves under every fourth
+                    # clue. No future clue is known when choosing the third move.
+                    for _, mask in choices[:2]:
+                        if mask not in values:
+                            values[mask] = self._fourth_value(mask, replies)
+                    replies[key] = max(choices[:2], key=lambda pair: values[pair[1]])[1]
+        return replies or None
+
+
 class HybridPlanner:
     """Compare all legal moves with a configurable objective and three-ply tiebreak."""
 
-    def __init__(self, board: Board, stop_event: Event | None = None, *, strategy="aggressive") -> None:
+    def __init__(self, board: Board, stop_event: Event | None = None, *, strategy="aggressive",
+                 algorithm="fast", discount=EARLY_DISCOUNT, adaptive=False) -> None:
         self.board = board
         self.line_planner = FastLinePlanner(board, stop_event)
         self.rollout_planner = Planner(
@@ -219,6 +320,7 @@ class HybridPlanner:
                 max_depth=CELL_COUNT,
                 seed=ROLLOUT_SEED,
                 strategy=strategy,
+                algorithm=algorithm, discount=discount, adaptive=adaptive,
                 refinement_budget=REFINEMENT_BUDGET,
             ),
             stop_event=stop_event,
@@ -233,7 +335,17 @@ class HybridPlanner:
         for move in legal_moves(state, clue):
             if has_won(state.rescued_mask | move_effect(self.board, move.index, clue)):
                 return PlanningResult(move, 1.0, 0, ((move, 1.0),))
-        lines = self.line_planner.choose_move(state, clue)
+        config = self.rollout_planner.config
+        lines = self.line_planner.choose_move(state, clue, shallow=config.algorithm == "rollout")
         self.rollout_planner.policy = self.line_planner.policy
-        return self.rollout_planner.choose_move(state, clue, route_plan=lines, deadline=deadline,
-                                                replies=self.line_planner.replies)
+        search = ContinuationSearch(self.line_planner, config)
+        short_wins = []
+        if config.algorithm == "hybrid":
+            for move, _ in lines.candidate_estimates:
+                remaining = search.policy.initial & ~move_effect(self.board, move.index, clue)
+                short_wins.append((move, search.short_replies(remaining)))
+        result = self.rollout_planner.choose_move(
+            state, clue, route_plan=lines, deadline=deadline, replies=self.line_planner.replies,
+            deepen=search.deepen if config.adaptive else None,
+        )
+        return replace(result, short_wins=tuple(short_wins))

@@ -13,7 +13,7 @@ from .model import (
     BOARD_SIZE, CELL_COUNT, WINNING_LINE_MASKS, GameState, Move, TargetType,
     apply_move, has_won, legal_moves, move_effect,
 )
-from .planner import PlanningResult, SearchCancelled, STRATEGIES
+from .planner import ALGORITHMS, EARLY_DISCOUNT, PlannerConfig, PlanningResult, SearchCancelled, STRATEGIES
 from .records import Recorder, cells, lines, now, snapshot
 from .screen_controls import ScreenControls
 from .vision import GameVision, InputConflict, VisionError
@@ -38,7 +38,10 @@ def _new_planner(board, args, stop_event, log):
             stop_event=stop_event,
             on_progress=lambda count: log(f"全局精确求解：已计算 {count:,} 个局面。"),
         )
-    return HybridPlanner(board, stop_event=stop_event, strategy=getattr(args, "strategy", "aggressive"))
+    return HybridPlanner(board, stop_event=stop_event, strategy=getattr(args, "strategy", "aggressive"),
+                         algorithm=getattr(args, "algorithm", "fast"),
+                         discount=getattr(args, "discount", EARLY_DISCOUNT),
+                         adaptive=getattr(args, "adaptive", False))
 
 
 def _plan_summary(state: GameState, clue: TargetType, plan: PlanningResult) -> str:
@@ -47,10 +50,16 @@ def _plan_summary(state: GameState, clue: TargetType, plan: PlanningResult) -> s
     if has_won(state.rescued_mask | cleared):
         return f"{effect}，本步即可通关。"
     if plan.time_limited and not plan.simulations:
-        return f"{effect}。首批模拟未在时限内完成，本步采用三步连线估值。"
+        return f"{effect}。首批模拟未在时限内完成，本步采用连线估值。"
     if not plan.simulations:
         return f"{effect}，含本步的期望解救次数为 {plan.expected_moves:.3f}。"
     timing = "已到时间预算，按完整批次计算。" if plan.time_limited else ""
+    if plan.deepened:
+        timing += "候选接近，已加深到第 4 步。"
+    elif plan.depth_limited:
+        timing += "加深未完成，沿用原搜索。"
+    if plan.short_wins:
+        timing += f"选中后两步内最优通关率 {dict(plan.short_wins)[plan.move]:.2%}。"
     return (
         f"{effect}。已模拟比较 {len(plan.candidate_estimates)} 个落点，"
         f"该格模拟 {plan.simulations} 次，含本步平均还需 {plan.expected_moves:.3f} 次解救。{timing}"
@@ -472,8 +481,11 @@ def _run(args, log, stop_event, on_state, on_progress, record):
     goal = rounds * (10 if ten else 1)
     if not getattr(args, "exact_planner", False):
         strategy = getattr(args, "strategy", "aggressive")
-        description = "优先较早通关，越晚通关每多一步的影响越小" if strategy == "aggressive" else "优先降低平均步数，每多一步都计入成本"
-        log(f"求解策略 · {STRATEGIES[strategy]}，{description}。")
+        algorithm = ALGORITHMS[getattr(args, "algorithm", "fast")]
+        discount = getattr(args, "discount", EARLY_DISCOUNT)
+        description = f"早胜系数 {discount:g}" if strategy == "aggressive" else "优先降低平均步数"
+        adaptive = "开" if getattr(args, "adaptive", False) else "关"
+        log(f"求解算法 · {algorithm}，{STRATEGIES[strategy]}，{description}，自适应加深{adaptive}。")
     log(f"已连接 {info.title}   ·   PID {info.pid}   ·   {info.width} × {info.height}")
 
     def update(**values):
@@ -613,7 +625,10 @@ def main() -> int:
     parser.add_argument("--pid", type=int, default=None, help="目标Windows进程PID")
     parser.add_argument("--hwnd", type=lambda value: int(value, 0), default=None, help="目标窗口句柄")
     parser.add_argument("--rounds", type=int, default=1, help="自动通关局数")
-    parser.add_argument("--planner", choices=("fast", "exact"), default="fast", help="快速近似或全局精确策略")
+    parser.add_argument("--planner", choices=(*ALGORITHMS, "exact"), default="fast",
+                        help="fast 经典前瞻，rollout 快速模拟，hybrid 精算混合，exact 全局精确")
+    parser.add_argument("--discount", type=float, default=EARLY_DISCOUNT, help="早胜系数 0.5 至 0.999")
+    parser.add_argument("--adaptive", action="store_true", help="首轮接近时加深搜索")
     parser.add_argument("--strategy", choices=tuple(STRATEGIES), default="aggressive", help="快速模式策略，aggressive 偏激进，conservative 偏保守")
     parser.add_argument("--play", action="store_true", help="发送真实点击；默认仅预览")
     parser.add_argument("--poll-interval", type=float, default=0.25, help="点击后检查间隔秒数")
@@ -623,6 +638,11 @@ def main() -> int:
     args.window_pid = args.pid
     args.window_handle = args.hwnd
     args.exact_planner = args.planner == "exact"
+    args.algorithm = args.planner
+    try:
+        PlannerConfig(discount=args.discount)
+    except ValueError as exc:
+        parser.error(str(exc))
     args.rounds = max(1, args.rounds)
     if args.poll_interval <= 0 or args.verify_timeout <= 0 or args.startup_timeout <= 0:
         parser.error("poll-interval、verify-timeout 和 startup-timeout 必须为正数")

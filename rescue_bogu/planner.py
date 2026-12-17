@@ -9,6 +9,7 @@ import math
 import random
 from threading import Event
 from time import perf_counter
+from typing import Callable
 
 from .model import (
     GameState,
@@ -22,12 +23,14 @@ from .rollout import FULL_MASK, KING, RolloutPolicy
 
 
 STRATEGIES = {"aggressive": "偏激进", "conservative": "偏保守"}
+ALGORITHMS = {"fast": "经典前瞻", "rollout": "快速模拟", "hybrid": "精算混合"}
 EARLY_DISCOUNT = 0.88
+Transition = tuple[int, int] | tuple[int, int, int]
 
 
-def early_score(steps: int) -> float:
+def early_score(steps: int, discount: float = EARLY_DISCOUNT) -> float:
     """Earlier wins earn more, with diminishing penalties for long games."""
-    return EARLY_DISCOUNT ** (steps - 1)
+    return discount ** (steps - 1)
 
 
 class SearchCancelled(RuntimeError):
@@ -45,8 +48,15 @@ class PlannerConfig:
     clue_weights: tuple[float, ...] | None = None
     refinement_budget: int = 0
     strategy: str = "aggressive"
+    algorithm: str = "fast"
+    discount: float = EARLY_DISCOUNT
+    adaptive: bool = False
 
     def __post_init__(self) -> None:
+        if self.algorithm not in ALGORITHMS:
+            raise ValueError("未知求解算法")
+        if not 0.5 <= self.discount <= 0.999:
+            raise ValueError("早胜系数请填写 0.5 到 0.999 之间的数字。")
         if self.strategy not in STRATEGIES:
             raise ValueError("unknown strategy")
         if self.rollouts < 1:
@@ -75,6 +85,10 @@ class PlanningResult:
     close: tuple[Move, ...] = ()
     early_scores: tuple[tuple[Move, float], ...] = ()
     costs: tuple[tuple[Move, tuple[int, ...]], ...] = field(default=(), repr=False, compare=False)
+    short_wins: tuple[tuple[Move, float], ...] = ()
+    deepened: bool = False
+    depth_limited: bool = False
+    screening_means: tuple[tuple[Move, float], ...] = ()
 
 
 def _competitive(samples: dict[Move, list[float]], errors: float) -> list[Move]:
@@ -109,8 +123,9 @@ class Planner:
     def _scores(self, samples):
         # Both objectives maximize utility. The conservative policy charges
         # every extra click equally, even in the slow tail.
-        score = early_score if self.config.strategy == "aggressive" else lambda steps: -steps
-        return {m: list(map(score, costs)) for m, costs in samples.items()}
+        if self.config.strategy == "conservative":
+            return {m: [-n for n in costs] for m, costs in samples.items()}
+        return {m: [early_score(n, self.config.discount) for n in costs] for m, costs in samples.items()}
 
     def _tapes(self, rng: random.Random, count: int) -> list[list[float]]:
         depth = self.config.max_depth - 1
@@ -132,7 +147,8 @@ class Planner:
         *,
         route_plan: PlanningResult | None = None,
         deadline: float = math.inf,
-        replies: dict[tuple[int, TargetType], int] | None = None,
+        replies: dict[Transition, int] | None = None,
+        deepen: Callable[[list[int], float], dict[Transition, int] | None] | None = None,
     ) -> PlanningResult:
         clue = TargetType(clue)
         forbidden = forbidden_moves or set()
@@ -181,6 +197,8 @@ class Planner:
             return replace(route_plan, time_limited=True, dominated=tuple(sorted(dominated)),
                            route_scores=route_plan.candidate_estimates)
         finalists = samples
+        screening_means = tuple((m, sum(costs) / len(costs)) for m, costs in samples.items())
+        deepened = depth_limited = False
         if finished and self.config.refinement_budget and len(candidates) > 1:
             scores = self._scores(samples)
             keep = set(_competitive(scores, errors=2.5))
@@ -195,12 +213,30 @@ class Planner:
             batches = min(15, self.config.refinement_budget // (len(finalists) * len(tapes)))
             if len(finalists) > 1 and batches:
                 extra = self._tapes(rng, batches * len(tapes))
+                if deepen and len(_competitive(scores, errors=1.5)) > 1:
+                    # Compare identical depths on identical tapes. Keep the original
+                    # batch intact if the deeper policy cannot be built in time.
+                    starts = [frozen ^ effects[m] for m in finalists]
+                    deeper = deepen(starts, deadline)
+                    if deeper is not None:
+                        fresh = {m: [] for m in finalists}
+                        updated = dict(replies or {})
+                        updated.update(deeper)
+                        if self._simulate(policy, frozen, effects, fresh, tapes, updated, distributions, deadline):
+                            finalists = fresh
+                            samples.update(fresh)
+                            transitions = updated
+                            deepened = True
+                    depth_limited = not deepened
                 finished = self._simulate(policy, frozen, effects, finalists, extra, transitions, distributions, deadline)
 
         means = {m: sum(costs) / len(costs) for m, costs in samples.items()}
         scores = self._scores(samples)
         utility = {m: sum(values) / len(values) for m, values in scores.items()}
-        early = {m: sum(map(early_score, values)) / len(values) for m, values in samples.items()}
+        early = utility if self.config.strategy == "aggressive" else {
+            m: sum(early_score(n, self.config.discount) for n in values) / len(values)
+            for m, values in samples.items()
+        }
         ranked = sorted(means.items(), key=lambda pair: -utility[pair[0]])
         best = max(finalists, key=utility.get)
         close = [best]
@@ -215,6 +251,8 @@ class Planner:
             dominated=tuple(sorted(dominated)),
             route_scores=route_plan.candidate_estimates if route_plan else (),
             finalists=tuple(finalists), close=tuple(close),
+            deepened=deepened, depth_limited=depth_limited,
+            screening_means=screening_means,
             early_scores=tuple(early.items()),
             costs=tuple((m, tuple(costs)) for m, costs in samples.items()),
         )
@@ -226,7 +264,7 @@ class Planner:
         effects: dict[Move, int],
         samples: dict[Move, list[int]],
         tapes: list[list[float]],
-        transitions: dict[tuple[int, TargetType], int],
+        transitions: dict[Transition, int],
         distributions: dict[int, tuple],
         deadline: float,
     ) -> bool:
@@ -256,7 +294,10 @@ class Planner:
                                 counts = tickets
                         cumulative = distributions[mask] = tuple(accumulate(counts))
                     hint = bisect_right(cumulative, draw * cumulative[-1])
+                    # A cross can reach the same mask at different depths.
                     key = (mask, hint)
+                    if step <= 4 and (step, mask, hint) in transitions:
+                        key = (step, mask, hint)
                     after = transitions.get(key)
                     if after is None:
                         after = transitions[key] = policy.advance(mask, hint)

@@ -24,10 +24,13 @@ class ControlTests(unittest.TestCase):
             with self.subTest(size=size):
                 self.root.geometry(size)
                 self.root.update()
-                self.assertEqual(p.ten_box.winfo_rooty(), p.strategy_box.winfo_rooty())
-                self.assertLess(p.strategy_box.winfo_rooty() + p.strategy_box.winfo_height(),
+                self.assertLess(p.ten_box.winfo_rooty() + p.ten_box.winfo_height(),
+                                p.algorithm_box.winfo_rooty())
+                self.assertEqual(p.algorithm_box.winfo_rooty(), p.strategy_box.winfo_rooty())
+                self.assertLess(p.coefficient.winfo_rooty() + p.coefficient.winfo_height(),
                                 p.play.winfo_rooty())
-                for bar in (p.ten_box, p.strategy_box):
+                self.assertGreaterEqual(p.view.winfo_height(), 24)
+                for bar in (p.ten_box, p.strategy_box, p.algorithm_box):
                     for button in bar.buttons.values():
                         self.assertGreaterEqual(button.winfo_width(), 76)
                 help_icon = p.strategy_help
@@ -84,6 +87,37 @@ class ControlTests(unittest.TestCase):
         with patch("rescue_bogu.gui.webbrowser.open") as opened:
             p.bug_link.invoke()
             opened.assert_called_once_with(f"{REPO_URL}/blob/main/BUG_REPORT.md")
+
+    def test_algorithm_tuning_and_lock(self):
+        p = self.panel
+        self.addCleanup(p.reset_search)
+        self.addCleanup(p.busy, False)
+        p.windows = {"test": SimpleNamespace(title="test", pid=123, hwnd=456)}
+        p.combo.set("test")
+        p.algorithm_box.buttons["hybrid"].invoke()
+        p.adaptive_box.invoke()
+        with patch("rescue_bogu.gui.threading.Thread") as thread:
+            for bad in ("", "0.499", "1", "nan", "abc"):
+                p.discount.set(bad)
+                p.launch(True)
+                thread.assert_not_called()
+            p.discount.set("0.935")
+            for play in (False, True):
+                p.launch(play)
+                args, = thread.call_args.kwargs["args"]
+                self.assertEqual((args.algorithm, args.discount, args.adaptive), ("hybrid", .935, True))
+                self.assertTrue(p.coefficient.instate(["disabled"]))
+                p.reset_algorithm.invoke()
+                p.algorithm_box.buttons["fast"].invoke()
+                p.adaptive_box.invoke()
+                self.assertEqual(p.algorithm.get(), "hybrid")
+                self.assertTrue(p.adaptive.get())
+                p.busy(False)
+        p.strategy.set("conservative")
+        self.assertTrue(p.coefficient.instate(["disabled"]))
+        p.reset_algorithm.invoke()
+        self.assertEqual((p.algorithm.get(), p.discount.get(), p.adaptive.get()), ("fast", "0.88", False))
+        self.assertFalse(p.coefficient.instate(["disabled"]))
 
     def test_selected_strategy_reaches_preview_and_play(self):
         p = self.panel
